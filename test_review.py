@@ -42,11 +42,12 @@ class ReviewTests(unittest.TestCase):
             if path == "/draft_notes" and "position" in data and self.reject_inline:
                 raise review.requests.HTTPError(response=Mock(status_code=400))
             self.posts.append((path, data))
-            return
+            return {"id": len(self.posts)}
         if path.startswith("/notes?"):
             return self.notes
         if path.startswith("/draft_notes?"):
-            return self.drafts
+            start = (int(path.split("page=")[-1]) - 1) * 100
+            return self.drafts[start:start + 100]
         return {"": self.mr, "/versions": self.versions,
                 f"/versions/{self.version['id']}": self.version, "/approvals": {"approved_by": []}}[path]
 
@@ -86,9 +87,50 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("1 posted as inline comments", self.published()[1])
 
     def test_leftover_drafts_cleared_first(self):
-        self.drafts = [dict(id=11), dict(id=12)]
+        self.drafts = [dict(id=i, author_id=7, note=f"<!-- tanuki:{SHA} -->") for i in range(101)]
         self.run_review(False)
-        self.assertEqual(self.paths()[:2], ["DELETE /draft_notes/11", "DELETE /draft_notes/12"])
+        self.assertEqual(self.paths()[:101], [f"DELETE /draft_notes/{i}" for i in range(101)])
+        self.assertEqual(self.posts[-1][1]["ids"], [102])
+
+    def test_mixed_drafts_stop_before_any_write(self):
+        owned = dict(id=1, author_id=7, note="<!-- tanuki:finding:0123456789abcdef -->")
+        for other in (dict(owned, author_id=8), dict(owned, note="manual draft")):
+            self.drafts = [owned] * 100 + [other]
+            with self.assertRaisesRegex(RuntimeError, "Unrelated draft"):
+                self.run_review()
+            self.assertFalse(self.posts)
+
+    def test_duplicate_model_finding_once(self):
+        self.model.return_value = {"findings": [finding(), finding()]}
+        self.run_review(False)
+        inline, summary = self.published()
+        self.assertIn("**1 finding** (", summary)
+        self.assertEqual(self.posts[-1][1]["ids"], [1, 2])
+
+    def test_same_code_different_context(self):
+        self.file["diff"] = "@@ -0,0 +1,4 @@\n+first\n+call\n+second\n+call"
+        self.model.return_value = {"findings": [finding(line=2, end_line=2)]}
+        self.run_review(False)
+        self.notes = [dict(body=self.published()[0], author=dict(id=7))]
+        self.posts.clear()
+        self.model.return_value = {"findings": [finding(line=4, end_line=4)]}
+        self.run_review(False)
+        self.assertEqual(len(self.published()), 2)
+
+    def test_identical_windows_keep_distinct_occurrences(self):
+        self.file["diff"] = "@@ -0,0 +1,6 @@\n" + "+a\n+call\n+b\n" * 2
+        self.model.return_value = {"findings": [finding(line=i, end_line=i) for i in (2, 5)]}
+        self.run_review(False)
+        first, second, summary = self.published()
+        self.assertNotEqual(first, second)
+
+    def test_resolved_finding_can_be_raised_again(self):
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review(False)
+        self.notes = [dict(body=self.published()[0], author=dict(id=7), resolved=True)]
+        self.posts.clear()
+        self.run_review(False)
+        self.assertEqual(len(self.published()), 2)
 
     def test_suggestion(self):
         self.model.return_value = {"findings": [finding(suggestion="newer\n")]}
@@ -288,6 +330,12 @@ class ReviewTests(unittest.TestCase):
 
 
 class DiffTests(unittest.TestCase):
+    def test_git_line_boundaries(self):
+        for ending in ("", "\n", "\r\n"):
+            diff = "@@ -0,0 +1,2 @@\r\n+one\u2028+part\r\n+two" + ending
+            lines, _ = review.parse_diff(diff)
+            self.assertEqual(lines, {1: (None, "one\u2028+part", 0), 2: (None, "two", 0)})
+
     def test_numbering(self):
         lines, numbered = review.parse_diff("@@ -4,3 +4,4 @@\n a\n-b\n+B\n+C\n d\n\\ No newline")
         self.assertEqual(lines, {4: (4, "a", 0), 5: (None, "B", 0), 6: (None, "C", 0),

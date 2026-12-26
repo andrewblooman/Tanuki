@@ -82,10 +82,17 @@ def load_skills(root=SKILLS):
     return skills
 
 
+def diff_lines(diff):
+    """Git separates lines with LF. Unicode separators are source text."""
+    if not diff:
+        return []
+    return diff.replace("\r\n", "\n").removesuffix("\n").split("\n")
+
+
 def parse_diff(diff):
     """Return {new line: (old line or None, text, hunk)} and a line-numbered copy."""
     lines, numbered, old, new, hunk = {}, [], 0, 0, -1
-    for raw in diff.splitlines():
+    for raw in diff_lines(diff):
         match = HUNK.match(raw)
         if match:
             old, new, hunk = int(match[1]), int(match[2]), hunk + 1
@@ -148,7 +155,7 @@ def validate(result, files, skills):
     if not isinstance(items, list) or len(items) > 50:
         raise ValueError("Invalid findings")
     by_path = {f["new_path"]: f for f in files}
-    rows = []
+    rows, seen = [], set()
     for item in items:
         if not isinstance(item, dict) or set(item) != FINDING_FIELDS:
             raise ValueError("Invalid finding")
@@ -163,6 +170,10 @@ def validate(result, files, skills):
         rule = skills.get(item["skill"], {}).get("rules", {}).get(item["rule"])
         if rule is None:
             raise ValueError("Unknown skill or rule")
+        identity = tuple(item[k] for k in sorted(FINDING_FIELDS))
+        if identity in seen:
+            continue
+        seen.add(identity)
         file = by_path[item["path"]]
         lines = parse_diff(file["diff"])[0]
         span = range(item["line"], item["end_line"] + 1)
@@ -172,6 +183,7 @@ def validate(result, files, skills):
             item, rank=LEVELS.index(rule["severity"]), anchored=anchored,
             old_path=file["old_path"],
             old_line=lines[item["end_line"]][0] if anchored else None,
+            context=anchor_context(lines, span) if anchored else None,
             code=[lines[n][1] for n in span] if anchored else [],
         ))
     return sorted(rows, key=lambda row: row["rank"])
@@ -187,7 +199,7 @@ def low_impact(files):
                 or f["a_mode"] != "100644" or f["b_mode"] != "100644"
                 or any(f[k] for k in ("new_file", "deleted_file", "renamed_file"))):
             return False
-        lines = f["diff"].splitlines()
+        lines = diff_lines(f["diff"])
         if not lines or not lines[0].startswith("@@ "):
             return False
         edits = [line for line in lines if line.startswith(("+", "-"))]
@@ -238,9 +250,28 @@ def snapshot(api, sha):
     raise ValueError("Diff unavailable or incomplete")
 
 
+def anchor_context(lines, span):
+    """Distinguish repeated snippets by their neighbours and occurrence in the patch."""
+    def neighbour(n, hunk):
+        if n in lines and lines[n][2] == hunk:
+            return lines[n][1]
+        return None
+
+    width = len(span)
+
+    def window(start):
+        hunk = lines[start][2]
+        return [neighbour(n, hunk) for n in range(start - 1, start + width + 1)]
+
+    context = window(span.start)
+    earlier = sum(window(n) == context for n in lines
+                  if n < span.start and lines[n][1] == lines[span.start][1])
+    return context, earlier
+
+
 def fingerprint(row):
-    """Stable across pushes: same file, rule and code text, whatever the line number."""
-    key = [row["path"], row["skill"], row["rule"], [c.strip() for c in row["code"]]]
+    """Stable across line-number shifts when the local context is unchanged."""
+    key = [row["path"], row["skill"], row["rule"], row["context"]]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
 
 
@@ -299,7 +330,8 @@ def bot_markers(api):
     bot, markers = int(os.environ["BOT_USER_ID"]), set()
     for page in range(1, 51):
         batch = api(f"/notes?per_page=100&page={page}&sort=asc&order_by=created_at")
-        markers.update(n["body"].partition("\n")[0] for n in batch if n["author"]["id"] == bot)
+        markers.update(n["body"].partition("\n")[0] for n in batch if n["author"]["id"] == bot
+                       and not n.get("resolved"))
         if len(batch) < 100:
             return markers
     raise RuntimeError("Incomplete MR note history")
@@ -312,13 +344,37 @@ def review_key(version, target):
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
+DRAFT_MARKER = re.compile(
+    r"<!-- tanuki:(?:finding:[0-9a-f]{16}|review:[0-9a-f]{64}:(?:clean|findings)|[0-9a-f]{40,64}) -->"
+)
+
+
+def clear_review_drafts(api):
+    # Deleting while paging shifts subsequent pages. Older GitLab versions also
+    # publish every pending draft, so stop before any writes on mixed queues.
+    ids = []
+    for page in range(1, 51):
+        batch = api(f"/draft_notes?per_page=100&page={page}")
+        for draft in batch:
+            marker = draft["note"].partition("\n")[0]
+            if (draft["author_id"] != int(os.environ["BOT_USER_ID"])
+                    or not DRAFT_MARKER.fullmatch(marker)):
+                raise RuntimeError("Unrelated draft found, refusing to bulk publish")
+            ids.append(int(draft["id"]))
+        if len(batch) < 100:
+            break
+    else:
+        raise RuntimeError("Incomplete draft history")
+    for draft_id in ids:
+        api(f"/draft_notes/{draft_id}", method="DELETE")
+
+
 def publish(api, version, target, rows, existing, marker):
     """Return True only if this snapshot was published."""
     sha = version["head_commit_sha"]
-    # Drafts stay private to the bot until published; clear any a failed run left.
-    for draft in api("/draft_notes?per_page=100"):
-        api(f"/draft_notes/{int(draft['id'])}", method="DELETE")
-    posted, repeated, unplaced = 0, 0, []
+    clear_review_drafts(api)
+    draft_ids = []
+    repeated, unplaced = 0, []
     for row in rows:
         if not row["anchored"]:
             unplaced.append(row)
@@ -328,16 +384,16 @@ def publish(api, version, target, rows, existing, marker):
             repeated += 1
             continue
         try:
-            api("/draft_notes", note=inline_body(row, fp), position=position(row, version))
-            posted += 1
+            draft = api("/draft_notes", note=inline_body(row, fp), position=position(row, version))
+            draft_ids.append(draft["id"])
         except requests.HTTPError as error:
             if error.response is None or error.response.status_code != 400:
                 raise
             unplaced.append(row)  # GitLab rejected the position; report it in the summary.
-    api("/draft_notes", note=f"{marker}\n" + summary(sha, rows, posted, repeated, unplaced))
+    draft = api("/draft_notes", note=f"{marker}\n" + summary(sha, rows, len(draft_ids), repeated, unplaced))
     if not snapshot_is_current(api, version, target):
         return False
-    api("/draft_notes/bulk_publish", method="POST")
+    api("/draft_notes/bulk_publish", method="POST", ids=[*draft_ids, draft["id"]])
     return True
 
 
