@@ -124,13 +124,32 @@ class ReviewTests(unittest.TestCase):
         first, second, summary = self.published()
         self.assertNotEqual(first, second)
 
-    def test_resolved_finding_can_be_raised_again(self):
+    def test_resolved_finding_stays_dismissed(self):
         self.model.return_value = {"findings": [finding()]}
         self.run_review(False)
         self.notes = [dict(body=self.published()[0], author=dict(id=7), resolved=True)]
         self.posts.clear()
         self.run_review(False)
-        self.assertEqual(len(self.published()), 2)
+        [summary] = self.published()
+        self.assertIn("1 already raised", summary)
+
+    def test_reindent_or_neighbour_edit_not_reposted(self):
+        self.file["diff"] = "@@ -0,0 +1,3 @@\n+a\n+call\n+b"
+        self.model.return_value = {"findings": [finding(line=2, end_line=2)]}
+        self.run_review(False)
+        self.notes = [dict(body=self.published()[0], author=dict(id=7))]
+        self.file["diff"] = "@@ -0,0 +1,4 @@\n+a\n+inserted\n+    call\n+B"
+        self.model.return_value = {"findings": [finding(line=3, end_line=3)]}
+        self.posts.clear()
+        self.run_review(False)
+        [summary] = self.published()
+        self.assertIn("1 already raised", summary)
+
+    def test_same_code_reworded_finding_once(self):
+        self.model.return_value = {"findings": [finding(detail="one"), finding(detail="two")]}
+        self.run_review(False)
+        inline, summary = self.published()
+        self.assertIn("**1 finding** (", summary)
 
     def test_suggestion(self):
         self.model.return_value = {"findings": [finding(suggestion="newer\n")]}

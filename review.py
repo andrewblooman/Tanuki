@@ -215,20 +215,23 @@ def validate(result, files, skills):
         rule = skills.get(item["skill"], {}).get("rules", {}).get(item["rule"])
         if rule is None:
             raise ValueError("Unknown skill or rule")
-        identity = tuple(item[k] for k in sorted(FINDING_FIELDS))
-        if identity in seen:
-            continue
-        seen.add(identity)
         file = by_path[item["path"]]
         lines = parse_diff(file["diff"])[0]
         span = range(item["line"], item["end_line"] + 1)
         anchored = (0 < len(span) <= MAX_SPAN and all(n in lines for n in span)
                     and len({lines[n][2] for n in span}) == 1)
+        context = anchor_context(lines, span) if anchored else None
+        # Same rule on the same code is one finding, however the model worded it.
+        identity = ((item["skill"], item["rule"], item["path"], json.dumps(context)) if anchored
+                    else tuple(item[k] for k in sorted(FINDING_FIELDS)))
+        if identity in seen:
+            continue
+        seen.add(identity)
         rows.append(dict(
             item, rank=LEVELS.index(rule["severity"]), anchored=anchored,
             old_path=file["old_path"],
             old_line=lines[item["end_line"]][0] if anchored else None,
-            context=anchor_context(lines, span) if anchored else None,
+            context=context,
             code=[lines[n][1] for n in span] if anchored else [],
         ))
     return sorted(rows, key=lambda row: row["rank"])
@@ -298,26 +301,20 @@ def snapshot(api, sha):
 
 
 def anchor_context(lines, span):
-    """Distinguish repeated snippets by their neighbours and occurrence in the patch."""
-    def neighbour(n, hunk):
-        if n in lines and lines[n][2] == hunk:
-            return lines[n][1]
-        return None
+    """Identify a snippet by its code and how many identical snippets come before it in
+    the file's patch. Whitespace and neighbouring lines are ignored, so re-indenting or
+    editing an adjacent line does not repost a finding."""
+    def code(start):
+        return [lines[n][1].strip() if n in lines else None
+                for n in range(start, start + len(span))]
 
-    width = len(span)
-
-    def window(start):
-        hunk = lines[start][2]
-        return [neighbour(n, hunk) for n in range(start - 1, start + width + 1)]
-
-    context = window(span.start)
-    earlier = sum(window(n) == context for n in lines
-                  if n < span.start and lines[n][1] == lines[span.start][1])
-    return context, earlier
+    snippet = code(span.start)
+    earlier = sum(code(n) == snippet for n in lines if n < span.start)
+    return snippet, earlier
 
 
 def fingerprint(row):
-    """Stable across line-number shifts when the local context is unchanged."""
+    """Stable across line shifts, re-indentation and edits to neighbouring lines."""
     key = [row["path"], row["skill"], row["rule"], row["context"]]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
 
@@ -373,12 +370,12 @@ def summary(sha, rows, posted, repeated, unplaced):
 
 
 def bot_markers(api):
-    """Only trust markers on the first line of bot-authored notes."""
+    """Only trust markers on the first line of bot-authored notes. Resolved notes count
+    too: resolving a thread is how developers dismiss a finding, so it must stay quiet."""
     bot, markers = int(os.environ["BOT_USER_ID"]), set()
     for page in range(1, 51):
         batch = api(f"/notes?per_page=100&page={page}&sort=asc&order_by=created_at")
-        markers.update(n["body"].partition("\n")[0] for n in batch if n["author"]["id"] == bot
-                       and not n.get("resolved"))
+        markers.update(n["body"].partition("\n")[0] for n in batch if n["author"]["id"] == bot)
         if len(batch) < 100:
             return markers
     raise RuntimeError("Incomplete MR note history")
