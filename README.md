@@ -30,7 +30,7 @@ Run this directory as a separate private GitLab project named `tanuki`. A GitLab
 
        https://gitlab.example.com/api/v4/projects/REVIEWER_ID/ref/main/trigger/pipeline?token=TOKEN
 
-6. Open a test MR in any covered project and check the reviewer pipeline and the MR discussion. Reopening an MR or pushing to it (an update event with oldrev) also triggers a review. Findings are advisory. Configure independent merge requirements in GitLab.
+6. Open a test MR in any covered project and check the reviewer pipeline and the MR discussion. Reopening, pushing or changing the target branch triggers a review check. Findings are advisory. Configure independent merge requirements in GitLab.
 7. Optional approval: first enable removal of approvals on new commits in every covered project. Set `AUTO_APPROVE` to `true` only if Markdown changes cannot trigger sensitive builds or deployments anywhere on the instance. Approval applies only to MRs that target the project's own default branch. Keep required human approvals separate. To verify, approve an edit to an existing README, then push a code change and confirm the approval resets.
 
 ## Artwork
@@ -39,7 +39,7 @@ Run this directory as a separate private GitLab project named `tanuki`. A GitLab
 
 ## How a review appears
 
-Each review works like a Copilot pull request review and sends **one notification**. The bot writes every comment as a GitLab draft note (invisible to others), then publishes them all at once with `draft_notes/bulk_publish`, the same as **Submit review** in the UI. Drafts left by a failed run are deleted before the next attempt. This needs a GitLab version with the full Draft Notes API (create, delete, bulk publish). Each new push gets its own review and notification. With auto-approval on, GitLab also sends its own approval notification.
+Each review works like a Copilot pull request review and sends **one notification**. The bot writes every comment as a GitLab draft note (invisible to others), then publishes them all at once with `draft_notes/bulk_publish`, the same as **Submit review** in the UI. Drafts left by a failed run are deleted before the next attempt. This needs a GitLab version with the full Draft Notes API (create, delete, bulk publish). Tanuki checks the target branch, diff version and commit references before drafting and again before publishing. Duplicate events reuse the recorded outcome for that snapshot. A clean review can retry approval without another model call. Older SHA-only summaries suppress repeat reviews and automatic approval for that SHA. With auto-approval on, GitLab also sends its own approval notification.
 
 - **Inline comments.** Each finding becomes a diff comment on the lines it concerns, showing its severity, skill and rule. The model sees the diff with new-file line numbers and anchors each finding to a line range in one hunk, up to 20 lines long.
 - **Suggestions.** When the model is confident of a drop-in fix, the comment includes a GitLab suggestion block. Authors can apply it with one click, which creates a commit. Suggestions are dropped if they contain a code fence, a line that GitLab could read as a quick action (`/merge`, `/approve` and so on), or no change.
@@ -57,7 +57,7 @@ Skills use the open Agent Skills folder format that OpenAI skills also use. Each
 
 Add a folder to extend the review. The bot uses one tool-less call through LiteLLM, so OpenAI's hosted `skill_reference` mounting does not apply. All skills are sent in the prompt every time. The model selects a skill, rule and file. Python validates them and looks up severity. Critical findings appear first. No severity permits automatic approval when there are findings.
 
-Only same-project, non-draft MRs to the project's default branch with zero findings can qualify. The limit is three existing regular README.md (root) or docs/**/*.md files and 30 added plus removed lines. Approval includes the reviewed SHA. The bot never merges.
+Only same-project, non-draft MRs to the project's default branch with zero findings can qualify. The limit is three existing regular README.md (root) or docs/**/*.md files and 30 added plus removed lines. Tanuki fetches approval status before its final snapshot check. Approval includes the reviewed SHA. GitLab can still retarget the MR between that check and approval without changing the SHA. Leave automatic approval disabled unless server-side controls prevent that race. The bot never merges.
 
 The reviewer needs GitLab diff versions with patch_id_sha and complete unified diffs. Binary, unavailable, oversized (over 60,000 serialized characters) or incomplete changes and invalid model output require manual review. Check failed jobs and retry after resolving the cause. The model sees only the patch. It can miss issues or follow malicious text. Use separate dependency scanning for verified CVEs and CI for test execution.
 
