@@ -459,10 +459,28 @@ def snapshot_is_current(api, version, target, *, approval_project=None):
              (current["source_project_id"] == approval_project and not current["draft"])))
 
 
-def review(api, sha, project, approval_branch):
+def skip_author_ids(value):
+    """Parse SKIP_AUTHOR_IDS: comma-separated numeric GitLab user IDs (IDs, not
+    usernames, because usernames can be renamed). Reject anything else loudly."""
+    ids = set()
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not re.fullmatch(r"[0-9]{1,12}", part):
+            raise ValueError("SKIP_AUTHOR_IDS must be comma-separated numeric user IDs")
+        ids.add(int(part))
+    return frozenset(ids)
+
+
+def review(api, sha, project, approval_branch, skip_authors=frozenset()):
     mr = api()
     if mr["state"] != "opened" or mr["sha"] != sha:
         return "stale"
+    # The author comes from the API, never the payload. Skipped MRs get no model call,
+    # no comment, no notification and no approval.
+    if skip_authors and mr["author"]["id"] in skip_authors:
+        return "skipped_author"
     stage = "snapshot"
     try:
         version = snapshot(api, sha)
@@ -528,10 +546,11 @@ def main():
     if not re.fullmatch("[a-f0-9]{40,64}", sha):
         raise ValueError("Invalid SHA")
     iid = int(attrs["iid"])
+    skip_authors = skip_author_ids(os.getenv("SKIP_AUTHOR_IDS"))
     log_event("review_started", project_id=project, mr_iid=iid)
     api = GitLab(project, iid)
     approval_branch = api.default_branch() if os.getenv("AUTO_APPROVE") == "true" else None
-    return review(api, sha, project, approval_branch)
+    return review(api, sha, project, approval_branch, skip_authors=skip_authors)
 
 
 def run():
