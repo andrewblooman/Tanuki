@@ -24,6 +24,7 @@ Run this directory as a separate private GitLab project named `tanuki`. A GitLab
    - `LLM_BASE_URL`: the proxy's HTTPS URL, for example `https://litellm.internal.example.com`.
    - `LLM_API_KEY`: the LiteLLM virtual key (masked and hidden).
    - `LLM_MODEL`: the model name exposed by the proxy, for example `gpt-oss-120b`.
+   - `SKIP_AUTHOR_IDS` (optional): comma-separated numeric user IDs whose MRs Tanuki ignores, for example dependency bots such as Renovate. Find an ID on the user's profile page or with `GET /api/v4/users?username=<name>`. Use IDs, not usernames, because usernames can be renamed. An invalid value fails the job.
 
    Leave `AUTO_APPROVE` unset.
 5. Create a pipeline trigger token in the reviewer project. In **Admin → System hooks**, add a hook with only **Merge request events** selected and SSL verification enabled. Use the following URL, substituting your GitLab host, the **reviewer** project ID, its protected branch and the trigger token. Only admins can see system hooks, but treat the URL as a secret.
@@ -49,6 +50,8 @@ Each review works like a Copilot pull request review and sends **one notificatio
 Model text is shown inside a code span, so it cannot trigger mentions, links, images or quick actions. Suggestion blocks are the only model output rendered as code, and a human must apply them.
 
 ## Policy and limits
+
+MRs whose author is listed in `SKIP_AUTHOR_IDS` get no review, comment, notification or automatic approval. The author is read from the GitLab API, not the webhook payload. The MR's author decides, so commits a person pushes to a skipped bot's MR are not reviewed either. Skip only accounts whose MRs are reviewed another way.
 
 Skills use the open Agent Skills folder format that OpenAI skills also use. Each `skills/<name>/` folder contains:
 

@@ -51,9 +51,22 @@ class ReviewTests(unittest.TestCase):
         return {"": self.mr, "/versions": self.versions,
                 f"/versions/{self.version['id']}": self.version, "/approvals": {"approved_by": []}}[path]
 
-    def run_review(self, enabled=True):
+    def run_review(self, enabled=True, skip_authors=frozenset()):
         with patch.object(review, "infer", self.model):
-            review.review(self.api, SHA, 1, "main" if enabled else None)
+            return review.review(self.api, SHA, 1, "main" if enabled else None,
+                                 skip_authors=skip_authors)
+
+    def test_skipped_author_gets_nothing(self):
+        self.mr["author"] = dict(id=99)
+        self.assertEqual(self.run_review(skip_authors=frozenset({99, 100})), "skipped_author")
+        self.model.assert_not_called()
+        self.assertFalse(self.posts)
+
+    def test_other_authors_still_reviewed(self):
+        self.mr["author"] = dict(id=5)
+        self.run_review(skip_authors=frozenset({99}))
+        self.model.assert_called_once()
+        self.assertEqual(self.posts[-1], ("/approve", {"sha": SHA}))
 
     def paths(self):
         return [p for p, _ in self.posts]
@@ -540,3 +553,35 @@ class GitLabClientTests(unittest.TestCase):
         base = "https://gitlab.example.com/api/v4/projects/1/merge_requests/2"
         self.assertEqual(calls, [("POST", base + "/draft_notes/bulk_publish", None),
                                  ("DELETE", base + "/draft_notes/5", None)])
+
+
+class SkipAuthorTests(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(review.skip_author_ids(None), frozenset())
+        self.assertEqual(review.skip_author_ids(""), frozenset())
+        self.assertEqual(review.skip_author_ids(" 12, 34 ,,56 "), frozenset({12, 34, 56}))
+
+    def test_invalid_values_rejected(self):
+        for value in ("renovate-bot", "12;34", "-5", "1.5", "٣", "1" * 13):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                review.skip_author_ids(value)
+
+    def test_main_passes_ids_and_fails_before_api_calls(self):
+        event = {"object_kind": "merge_request", "object_attributes": {
+            "target_project_id": 42, "iid": 5, "action": "open", "last_commit": {"id": SHA}}}
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as payload:
+            json.dump(event, payload)
+            payload.flush()
+            env = dict(TRIGGER_PAYLOAD=payload.name, REVIEW_TOKEN="t",
+                       CI_API_V4_URL="https://gitlab.example.com/api/v4")
+            with patch.dict("os.environ", env, SKIP_AUTHOR_IDS="7, 8"), \
+                    patch.object(review, "review") as run:
+                review.main()
+            self.assertEqual(run.call_args.kwargs["skip_authors"], frozenset({7, 8}))
+            with patch.dict("os.environ", env, SKIP_AUTHOR_IDS="renovate"), \
+                    patch.object(review.requests, "request") as request, \
+                    patch.object(review, "review") as run:
+                with self.assertRaises(ValueError):
+                    review.main()
+            request.assert_not_called()
+            run.assert_not_called()
