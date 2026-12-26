@@ -22,14 +22,16 @@ class ReviewTests(unittest.TestCase):
                          renamed_file=False, deleted_file=False,
                          diff="@@ -1 +1 @@\n-old\n+new")
         self.mr = dict(sha=SHA, state="opened", source_project_id=1,
-                       draft=False, target_branch="main")
-        self.version = dict(head_commit_sha=SHA, base_commit_sha="b" * 40,
+                       draft=False, target_branch="main",
+                       diff_refs=dict(base_sha="b" * 40, start_sha="c" * 40, head_sha=SHA))
+        self.version = dict(id=3, head_commit_sha=SHA, base_commit_sha="b" * 40,
                             start_commit_sha="c" * 40, state="collected", real_size="1",
                             diffs=[self.file], patch_id_sha="patch")
         self.notes = []
         self.posts = []
         self.reject_inline = False
         self.drafts = []
+        self.versions = [dict(id=3, head_commit_sha=SHA)]
         self.model = Mock(return_value={"findings": []})
 
     def api(self, path="", method=None, **data):
@@ -45,7 +47,7 @@ class ReviewTests(unittest.TestCase):
             return self.notes
         if path.startswith("/draft_notes?"):
             return self.drafts
-        return {"": self.mr, "/versions": [dict(id=3, head_commit_sha=SHA)],
+        return {"": self.mr, "/versions": self.versions,
                 "/versions/3": self.version, "/approvals": {"approved_by": []}}[path]
 
     def run_review(self, enabled=True):
@@ -143,6 +145,37 @@ class ReviewTests(unittest.TestCase):
         self.notes = [dict(body=f"<!-- tanuki:{SHA} -->", author=dict(id=8))]
         self.run_review(False)
         self.assertEqual(len(self.published()), 1)
+
+    def change_during_review(self, **changes):
+        """Simulate the MR changing while the model runs; the API returns fresh objects."""
+        def infer(*args):
+            self.mr = dict(self.mr, **changes)
+            return {"findings": []}
+        self.model.side_effect = infer
+
+    def test_retarget_during_review_blocks_approval(self):
+        # Reviewed against "feature", retargeted to the default branch mid-review.
+        self.mr["target_branch"] = "feature"
+        self.change_during_review(target_branch="main")
+        self.run_review()
+        self.assertNotIn("/approve", self.paths())
+
+    def test_diff_change_before_approval_blocks_it(self):
+        refs = self.mr["diff_refs"]
+        for changes in (dict(diff_refs=dict(refs, base_sha="x" * 40)),
+                        dict(diff_refs=dict(refs, start_sha="x" * 40)),
+                        dict(diff_refs={}), dict(draft=True), dict(target_branch="other")):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.change_during_review(**changes)
+                self.run_review()
+                self.assertNotIn("/approve", self.paths())
+
+    def test_new_version_before_approval_blocks_it(self):
+        self.model.side_effect = lambda *a: (self.versions.insert(0, dict(id=4, head_commit_sha=SHA)),
+                                             {"findings": []})[1]
+        self.run_review()
+        self.assertNotIn("/approve", self.paths())
 
     def test_finding_blocks_approval(self):
         self.model.return_value = {"findings": [finding()]}

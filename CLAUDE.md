@@ -32,7 +32,7 @@ Flow: `main()` → `review()` → `snapshot()` → `load_skills()` → `prepare(
   - `<!-- tanuki:finding:{fp} -->` on inline notes: `fingerprint()` hashes path, skill, rule and the stripped code text (not line numbers), so findings on unchanged code are not reposted on later pushes.
 
   Renaming these markers makes the bot forget its previous comments.
-- **Auto-approval**: only with `AUTO_APPROVE=true`, zero findings, a same-project (not fork), non-draft MR targeting the project's own default branch (fetched from the API), and `low_impact()` true (at most 3 existing `README.md`/`docs/**/*.md` files, 30 changed lines, no mode, rename or new or deleted file changes). Approval is bound to the SHA.
+- **Auto-approval**: only with `AUTO_APPROVE=true`, zero findings, a same-project (not fork), non-draft MR targeting the project's own default branch (fetched from the API), and `low_impact()` true (at most 3 existing `README.md`/`docs/**/*.md` files, 30 changed lines, no mode, rename or new or deleted file changes). Approval is bound to the SHA. Just before approving, `unchanged()` re-reads the MR and checks that the latest version ID and `diff_refs` (base, start and head) still match the reviewed version, and that the target branch was the default branch both at the start and now. A matching head SHA alone is not enough: retargeting an MR keeps the SHA but changes the diff, and fires no new review.
 
 ## Security invariants (keep these when editing)
 

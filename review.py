@@ -334,6 +334,22 @@ def publish(api, sha, version, rows):
     api("/draft_notes/bulk_publish", method="POST")
 
 
+def unchanged(api, sha, version, project, approval_branch):
+    """Re-read the MR just before approving: the diff GitLab would merge must be the
+    one reviewed. Same head SHA is not enough: retargeting keeps the SHA but changes
+    the diff, and fires no new review."""
+    latest, current = api("/versions"), api()
+    refs = current.get("diff_refs") or {}
+    return bool(
+        latest and latest[0]["id"] == version["id"]
+        and refs.get("head_sha") == sha == version["head_commit_sha"]
+        and refs.get("base_sha") == version["base_commit_sha"]
+        and refs.get("start_sha") == version["start_commit_sha"]
+        and current["state"] == "opened" and current["sha"] == sha
+        and current["target_branch"] == approval_branch
+        and current["source_project_id"] == project and not current["draft"])
+
+
 def review(api, sha, project, approval_branch):
     mr = api()
     if mr["state"] != "opened" or mr["sha"] != sha:
@@ -352,9 +368,8 @@ def review(api, sha, project, approval_branch):
     if current["state"] != "opened" or current["sha"] != sha:
         return
     publish(api, sha, version, rows)
-    if (approval_branch and not rows and current["source_project_id"] == project
-            and not current["draft"] and current["target_branch"] == approval_branch
-            and low_impact(files)):
+    if (approval_branch and not rows and mr["target_branch"] == approval_branch
+            and low_impact(files) and unchanged(api, sha, version, project, approval_branch)):
         approved = api("/approvals")["approved_by"]
         if not any(a["user"]["id"] == int(os.environ["BOT_USER_ID"]) for a in approved):
             api("/approve", sha=sha)
