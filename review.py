@@ -1,6 +1,8 @@
 import hashlib
 import json
+import logging
 import os
+import random
 import re
 import time
 from pathlib import Path
@@ -82,10 +84,17 @@ def load_skills(root=SKILLS):
     return skills
 
 
+def diff_lines(diff):
+    """Git separates lines with LF. Unicode separators are source text."""
+    if not diff:
+        return []
+    return diff.replace("\r\n", "\n").removesuffix("\n").split("\n")
+
+
 def parse_diff(diff):
     """Return {new line: (old line or None, text, hunk)} and a line-numbered copy."""
     lines, numbered, old, new, hunk = {}, [], 0, 0, -1
-    for raw in diff.splitlines():
+    for raw in diff_lines(diff):
         match = HUNK.match(raw)
         if match:
             old, new, hunk = int(match[1]), int(match[2]), hunk + 1
@@ -113,12 +122,49 @@ def prepare(files):
             for f in files]
 
 
-def infer(files, skills):
+def log_event(event, **fields):
+    """Only pass controlled labels and counters, never payloads or exception messages."""
+    logging.info(json.dumps({"event": event, **fields}))
+
+
+def failure_fields(error):
+    fields = {"error": type(error).__name__}
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        fields["status"] = error.response.status_code
+    return fields
+
+
+def request_with_retry(service, send, *args, **kwargs):
+    """For GitLab reads and inference only. Never replay a GitLab mutation."""
+    for attempt in range(1, 4):
+        try:
+            response = send(*args, **kwargs)
+            response.raise_for_status()
+            return response
+        except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as error:
+            response = error.response
+            status = response.status_code if response is not None else None
+            if (attempt == 3 or isinstance(error, requests.exceptions.SSLError)
+                    or (status is not None and status not in (429, 500, 502, 503, 504))):
+                raise
+            delay = 2 ** (attempt - 1) + random.random()
+            if response is not None and "Retry-After" in response.headers:
+                value = response.headers["Retry-After"].strip()
+                if not value.isdecimal() or len(value) > 2 or int(value) > 30:
+                    raise
+                delay = max(delay, int(value))
+            log_event("retry", service=service, attempt=attempt, status=status,
+                      error=type(error).__name__, delay_seconds=round(delay, 2))
+            time.sleep(delay)
+
+
+def infer(files, skills, *, on_usage=None):
     """Call the LiteLLM proxy's OpenAI-compatible endpoint (backed by Bedrock)."""
     base = os.environ["LLM_BASE_URL"].rstrip("/")
     if not base.startswith("https://"):
         raise ValueError("LLM_BASE_URL must use https")
-    response = requests.post(
+    response = request_with_retry(
+        "litellm", requests.post,
         base + "/v1/chat/completions",
         headers={"Authorization": f"Bearer {os.environ['LLM_API_KEY']}"},
         json={
@@ -133,8 +179,14 @@ def infer(files, skills):
     )
     if response.is_redirect:
         raise RuntimeError("Unexpected redirect")
-    response.raise_for_status()
-    choice = response.json()["choices"][0]
+    result = response.json()
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        if on_usage is not None:
+            on_usage(usage)
+        log_event("inference_usage", **{k: usage[k] for k in ("prompt_tokens", "completion_tokens")
+                                        if type(usage.get(k)) is int})
+    choice = result["choices"][0]
     if choice["finish_reason"] != "stop":
         raise ValueError("Incomplete model response")
     return json.loads(choice["message"]["content"])
@@ -148,7 +200,7 @@ def validate(result, files, skills):
     if not isinstance(items, list) or len(items) > 50:
         raise ValueError("Invalid findings")
     by_path = {f["new_path"]: f for f in files}
-    rows = []
+    rows, seen = [], set()
     for item in items:
         if not isinstance(item, dict) or set(item) != FINDING_FIELDS:
             raise ValueError("Invalid finding")
@@ -168,10 +220,18 @@ def validate(result, files, skills):
         span = range(item["line"], item["end_line"] + 1)
         anchored = (0 < len(span) <= MAX_SPAN and all(n in lines for n in span)
                     and len({lines[n][2] for n in span}) == 1)
+        context = anchor_context(lines, span) if anchored else None
+        # Same rule on the same code is one finding, however the model worded it.
+        identity = ((item["skill"], item["rule"], item["path"], json.dumps(context)) if anchored
+                    else tuple(item[k] for k in sorted(FINDING_FIELDS)))
+        if identity in seen:
+            continue
+        seen.add(identity)
         rows.append(dict(
             item, rank=LEVELS.index(rule["severity"]), anchored=anchored,
             old_path=file["old_path"],
             old_line=lines[item["end_line"]][0] if anchored else None,
+            context=context,
             code=[lines[n][1] for n in span] if anchored else [],
         ))
     return sorted(rows, key=lambda row: row["rank"])
@@ -187,7 +247,7 @@ def low_impact(files):
                 or f["a_mode"] != "100644" or f["b_mode"] != "100644"
                 or any(f[k] for k in ("new_file", "deleted_file", "renamed_file"))):
             return False
-        lines = f["diff"].splitlines()
+        lines = diff_lines(f["diff"])
         if not lines or not lines[0].startswith("@@ "):
             return False
         edits = [line for line in lines if line.startswith(("+", "-"))]
@@ -210,11 +270,13 @@ class GitLab:
         return self.request(self.url + path, method, **data)
 
     def request(self, url, method=None, **data):
-        response = requests.request(
-            method or ("POST" if data else "GET"), url, headers=self.headers,
-            json=data or None, timeout=30, allow_redirects=False,
-        )
-        response.raise_for_status()
+        method = method or ("POST" if data else "GET")
+        options = dict(headers=self.headers, json=data or None, timeout=30, allow_redirects=False)
+        if method == "GET":
+            response = request_with_retry("gitlab", requests.request, method, url, **options)
+        else:
+            response = requests.request(method, url, **options)
+            response.raise_for_status()
         if response.is_redirect:
             raise RuntimeError("Unexpected redirect")
         return response.json() if response.content else None
@@ -238,9 +300,22 @@ def snapshot(api, sha):
     raise ValueError("Diff unavailable or incomplete")
 
 
+def anchor_context(lines, span):
+    """Identify a snippet by its code and how many identical snippets come before it in
+    the file's patch. Whitespace and neighbouring lines are ignored, so re-indenting or
+    editing an adjacent line does not repost a finding."""
+    def code(start):
+        return [lines[n][1].strip() if n in lines else None
+                for n in range(start, start + len(span))]
+
+    snippet = code(span.start)
+    earlier = sum(code(n) == snippet for n in lines if n < span.start)
+    return snippet, earlier
+
+
 def fingerprint(row):
-    """Stable across pushes: same file, rule and code text, whatever the line number."""
-    key = [row["path"], row["skill"], row["rule"], [c.strip() for c in row["code"]]]
+    """Stable across line shifts, re-indentation and edits to neighbouring lines."""
+    key = [row["path"], row["skill"], row["rule"], row["context"]]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
 
 
@@ -295,7 +370,8 @@ def summary(sha, rows, posted, repeated, unplaced):
 
 
 def bot_markers(api):
-    """Only trust markers on the first line of bot-authored notes."""
+    """Only trust markers on the first line of bot-authored notes. Resolved notes count
+    too: resolving a thread is how developers dismiss a finding, so it must stay quiet."""
     bot, markers = int(os.environ["BOT_USER_ID"]), set()
     for page in range(1, 51):
         batch = api(f"/notes?per_page=100&page={page}&sort=asc&order_by=created_at")
@@ -312,13 +388,37 @@ def review_key(version, target):
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
+DRAFT_MARKER = re.compile(
+    r"<!-- tanuki:(?:finding:[0-9a-f]{16}|review:[0-9a-f]{64}:(?:clean|findings)|[0-9a-f]{40,64}) -->"
+)
+
+
+def clear_review_drafts(api):
+    # Deleting while paging shifts subsequent pages. Older GitLab versions also
+    # publish every pending draft, so stop before any writes on mixed queues.
+    ids = []
+    for page in range(1, 51):
+        batch = api(f"/draft_notes?per_page=100&page={page}")
+        for draft in batch:
+            marker = draft["note"].partition("\n")[0]
+            if (draft["author_id"] != int(os.environ["BOT_USER_ID"])
+                    or not DRAFT_MARKER.fullmatch(marker)):
+                raise RuntimeError("Unrelated draft found, refusing to bulk publish")
+            ids.append(int(draft["id"]))
+        if len(batch) < 100:
+            break
+    else:
+        raise RuntimeError("Incomplete draft history")
+    for draft_id in ids:
+        api(f"/draft_notes/{draft_id}", method="DELETE")
+
+
 def publish(api, version, target, rows, existing, marker):
     """Return True only if this snapshot was published."""
     sha = version["head_commit_sha"]
-    # Drafts stay private to the bot until published; clear any a failed run left.
-    for draft in api("/draft_notes?per_page=100"):
-        api(f"/draft_notes/{int(draft['id'])}", method="DELETE")
-    posted, repeated, unplaced = 0, 0, []
+    clear_review_drafts(api)
+    draft_ids = []
+    repeated, unplaced = 0, []
     for row in rows:
         if not row["anchored"]:
             unplaced.append(row)
@@ -328,16 +428,19 @@ def publish(api, version, target, rows, existing, marker):
             repeated += 1
             continue
         try:
-            api("/draft_notes", note=inline_body(row, fp), position=position(row, version))
-            posted += 1
+            draft = api("/draft_notes", note=inline_body(row, fp), position=position(row, version))
+            draft_ids.append(draft["id"])
         except requests.HTTPError as error:
             if error.response is None or error.response.status_code != 400:
                 raise
             unplaced.append(row)  # GitLab rejected the position; report it in the summary.
-    api("/draft_notes", note=f"{marker}\n" + summary(sha, rows, posted, repeated, unplaced))
+    draft = api("/draft_notes", note=f"{marker}\n" + summary(sha, rows, len(draft_ids), repeated, unplaced))
     if not snapshot_is_current(api, version, target):
         return False
-    api("/draft_notes/bulk_publish", method="POST")
+    api("/draft_notes/bulk_publish", method="POST", ids=[*draft_ids, draft["id"]])
+    log_event("published", findings=len(rows), inline=len(draft_ids), repeated=repeated,
+              unplaced=len(unplaced), severity={level: sum(r["rank"] == i for r in rows)
+                                               for i, level in enumerate(LEVELS)})
     return True
 
 
@@ -359,40 +462,53 @@ def snapshot_is_current(api, version, target, *, approval_project=None):
 def review(api, sha, project, approval_branch):
     mr = api()
     if mr["state"] != "opened" or mr["sha"] != sha:
-        return
+        return "stale"
+    stage = "snapshot"
     try:
         version = snapshot(api, sha)
         files = version["diffs"]
         target = mr["target_branch"]
+        log_event("snapshot", files=len(files))
+        stage = "history"
         existing = bot_markers(api)
         key = review_key(version, target)
         flagged = f"<!-- tanuki:review:{key}:findings -->"
         clean = f"<!-- tanuki:review:{key}:clean -->"
         # Legacy summaries lack both a diff identity and a trustworthy outcome.
         if flagged in existing or f"<!-- tanuki:{sha} -->" in existing:
-            return
+            return "already_reviewed"
         rows = None
         if clean not in existing:
+            stage = "skills"
             skills = load_skills()
-            rows = validate(infer(prepare(files), skills), files, skills)
-    except Exception:
+            stage = "inference"
+            result = infer(prepare(files), skills)
+            stage = "validation"
+            rows = validate(result, files, skills)
+    except Exception as error:
+        log_event("processing_failed", stage=stage, **failure_fields(error))
         if api()["sha"] == sha:
             api("/notes", body=f"Tanuki review incomplete for {sha}. Manual review required.")
         raise RuntimeError("Review failed during diff, note history or model processing") from None
 
     if rows is not None:
         if not snapshot_is_current(api, version, target):
-            return
+            return "stale"
         marker = flagged if rows else clean
-        if not publish(api, version, target, rows, existing, marker) or rows:
-            return
+        if not publish(api, version, target, rows, existing, marker):
+            return "stale"
+        if rows:
+            return "published"
 
     if approval_branch and target == approval_branch and low_impact(files):
         approved = api("/approvals")["approved_by"]
         if any(a["user"]["id"] == int(os.environ["BOT_USER_ID"]) for a in approved):
-            return
+            return "already_approved"
         if snapshot_is_current(api, version, target, approval_project=project):
             api("/approve", sha=sha)
+            return "approved"
+        return "approval_skipped"
+    return "already_reviewed" if rows is None else "published"
 
 
 def main():
@@ -411,10 +527,25 @@ def main():
     sha = attrs["last_commit"]["id"]
     if not re.fullmatch("[a-f0-9]{40,64}", sha):
         raise ValueError("Invalid SHA")
-    api = GitLab(project, int(attrs["iid"]))
+    iid = int(attrs["iid"])
+    log_event("review_started", project_id=project, mr_iid=iid)
+    api = GitLab(project, iid)
     approval_branch = api.default_branch() if os.getenv("AUTO_APPROVE") == "true" else None
-    review(api, sha, project, approval_branch)
+    return review(api, sha, project, approval_branch)
+
+
+def run():
+    started = time.monotonic()
+    try:
+        outcome = main()
+    except Exception as error:
+        log_event("review_failed", **failure_fields(error),
+                  duration_seconds=round(time.monotonic() - started, 3))
+        raise SystemExit(1) from None
+    log_event("review_finished", outcome=outcome or "ignored",
+              duration_seconds=round(time.monotonic() - started, 3))
 
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    run()

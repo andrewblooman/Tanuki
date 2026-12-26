@@ -42,11 +42,12 @@ class ReviewTests(unittest.TestCase):
             if path == "/draft_notes" and "position" in data and self.reject_inline:
                 raise review.requests.HTTPError(response=Mock(status_code=400))
             self.posts.append((path, data))
-            return
+            return {"id": len(self.posts)}
         if path.startswith("/notes?"):
             return self.notes
         if path.startswith("/draft_notes?"):
-            return self.drafts
+            start = (int(path.split("page=")[-1]) - 1) * 100
+            return self.drafts[start:start + 100]
         return {"": self.mr, "/versions": self.versions,
                 f"/versions/{self.version['id']}": self.version, "/approvals": {"approved_by": []}}[path]
 
@@ -86,9 +87,69 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("1 posted as inline comments", self.published()[1])
 
     def test_leftover_drafts_cleared_first(self):
-        self.drafts = [dict(id=11), dict(id=12)]
+        self.drafts = [dict(id=i, author_id=7, note=f"<!-- tanuki:{SHA} -->") for i in range(101)]
         self.run_review(False)
-        self.assertEqual(self.paths()[:2], ["DELETE /draft_notes/11", "DELETE /draft_notes/12"])
+        self.assertEqual(self.paths()[:101], [f"DELETE /draft_notes/{i}" for i in range(101)])
+        self.assertEqual(self.posts[-1][1]["ids"], [102])
+
+    def test_mixed_drafts_stop_before_any_write(self):
+        owned = dict(id=1, author_id=7, note="<!-- tanuki:finding:0123456789abcdef -->")
+        for other in (dict(owned, author_id=8), dict(owned, note="manual draft")):
+            self.drafts = [owned] * 100 + [other]
+            with self.assertRaisesRegex(RuntimeError, "Unrelated draft"):
+                self.run_review()
+            self.assertFalse(self.posts)
+
+    def test_duplicate_model_finding_once(self):
+        self.model.return_value = {"findings": [finding(), finding()]}
+        self.run_review(False)
+        inline, summary = self.published()
+        self.assertIn("**1 finding** (", summary)
+        self.assertEqual(self.posts[-1][1]["ids"], [1, 2])
+
+    def test_same_code_different_context(self):
+        self.file["diff"] = "@@ -0,0 +1,4 @@\n+first\n+call\n+second\n+call"
+        self.model.return_value = {"findings": [finding(line=2, end_line=2)]}
+        self.run_review(False)
+        self.notes = [dict(body=self.published()[0], author=dict(id=7))]
+        self.posts.clear()
+        self.model.return_value = {"findings": [finding(line=4, end_line=4)]}
+        self.run_review(False)
+        self.assertEqual(len(self.published()), 2)
+
+    def test_identical_windows_keep_distinct_occurrences(self):
+        self.file["diff"] = "@@ -0,0 +1,6 @@\n" + "+a\n+call\n+b\n" * 2
+        self.model.return_value = {"findings": [finding(line=i, end_line=i) for i in (2, 5)]}
+        self.run_review(False)
+        first, second, summary = self.published()
+        self.assertNotEqual(first, second)
+
+    def test_resolved_finding_stays_dismissed(self):
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review(False)
+        self.notes = [dict(body=self.published()[0], author=dict(id=7), resolved=True)]
+        self.posts.clear()
+        self.run_review(False)
+        [summary] = self.published()
+        self.assertIn("1 already raised", summary)
+
+    def test_reindent_or_neighbour_edit_not_reposted(self):
+        self.file["diff"] = "@@ -0,0 +1,3 @@\n+a\n+call\n+b"
+        self.model.return_value = {"findings": [finding(line=2, end_line=2)]}
+        self.run_review(False)
+        self.notes = [dict(body=self.published()[0], author=dict(id=7))]
+        self.file["diff"] = "@@ -0,0 +1,4 @@\n+a\n+inserted\n+    call\n+B"
+        self.model.return_value = {"findings": [finding(line=3, end_line=3)]}
+        self.posts.clear()
+        self.run_review(False)
+        [summary] = self.published()
+        self.assertIn("1 already raised", summary)
+
+    def test_same_code_reworded_finding_once(self):
+        self.model.return_value = {"findings": [finding(detail="one"), finding(detail="two")]}
+        self.run_review(False)
+        inline, summary = self.published()
+        self.assertIn("**1 finding** (", summary)
 
     def test_suggestion(self):
         self.model.return_value = {"findings": [finding(suggestion="newer\n")]}
@@ -288,6 +349,12 @@ class ReviewTests(unittest.TestCase):
 
 
 class DiffTests(unittest.TestCase):
+    def test_git_line_boundaries(self):
+        for ending in ("", "\n", "\r\n"):
+            diff = "@@ -0,0 +1,2 @@\r\n+one\u2028+part\r\n+two" + ending
+            lines, _ = review.parse_diff(diff)
+            self.assertEqual(lines, {1: (None, "one\u2028+part", 0), 2: (None, "two", 0)})
+
     def test_numbering(self):
         lines, numbered = review.parse_diff("@@ -4,3 +4,4 @@\n a\n-b\n+B\n+C\n d\n\\ No newline")
         self.assertEqual(lines, {4: (4, "a", 0), 5: (None, "B", 0), 6: (None, "C", 0),
@@ -368,6 +435,17 @@ class InferTests(unittest.TestCase):
         self.assertEqual(kwargs["json"]["model"], "gpt-oss-120b")
         self.assertFalse(kwargs["allow_redirects"])
 
+    @patch("review.time.sleep")
+    def test_inference_timeout_then_success(self, sleep):
+        reply = self.reply()
+        reply.json.return_value["usage"] = {"prompt_tokens": 12, "completion_tokens": "private"}
+        with patch.object(review.requests, "post", side_effect=[review.requests.Timeout(), reply]), \
+                self.assertLogs(level="INFO") as logs:
+            self.assertEqual(review.infer([], {}), {"findings": []})
+        sleep.assert_called_once()
+        self.assertEqual(json.loads(logs.records[-1].message),
+                         {"event": "inference_usage", "prompt_tokens": 12})
+
     def test_rejects_plain_http(self):
         with patch.dict("os.environ", LLM_BASE_URL="http://litellm.example.com"), \
                 patch.object(review.requests, "post") as post:
@@ -382,6 +460,19 @@ class InferTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    def test_failure_logs_no_exception_text(self):
+        with patch.object(review, "main", side_effect=ValueError("secret")), \
+                self.assertLogs(level="INFO") as logs, self.assertRaises(SystemExit) as exit:
+            review.run()
+        self.assertEqual(exit.exception.code, 1)
+        self.assertNotIn("secret", str(logs.output))
+        self.assertEqual(json.loads(logs.records[0].message)["event"], "review_failed")
+
+    def test_finished_log(self):
+        with patch.object(review, "main", return_value="stale"), self.assertLogs(level="INFO") as logs:
+            review.run()
+        self.assertEqual(json.loads(logs.records[0].message)["outcome"], "stale")
+
     def test_any_project_is_reviewed(self):
         event = {"object_kind": "merge_request", "object_attributes": {
             "target_project_id": 42, "iid": 5, "action": "open",
@@ -409,6 +500,36 @@ class MainTests(unittest.TestCase):
 
 @patch.dict("os.environ", CI_API_V4_URL="https://gitlab.example.com/api/v4", REVIEW_TOKEN="t")
 class GitLabClientTests(unittest.TestCase):
+    @patch("review.time.sleep")
+    def test_rate_limit_waits_then_recovers(self, sleep):
+        limited = review.requests.Response()
+        limited.status_code = 429
+        limited.headers["Retry-After"] = "5"
+        ok = Mock(is_redirect=False, content=b"[]")
+        ok.json.return_value = []
+        with patch.object(review.requests, "request", side_effect=[limited, ok]):
+            self.assertEqual(review.GitLab(1, 2)("/versions"), [])
+        sleep.assert_called_once_with(5)
+
+    @patch("review.time.sleep")
+    def test_read_retry_limit(self, sleep):
+        with patch.object(review.requests, "request", side_effect=review.requests.Timeout()) as send:
+            with self.assertRaises(review.requests.Timeout):
+                review.GitLab(1, 2)()
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_no_retry_for_writes_or_permanent_errors(self):
+        for method, status in (("POST", 503), ("DELETE", 502), ("GET", 403), ("GET", 429)):
+            response = review.requests.Response()
+            response.status_code = status
+            response.headers["Retry-After"] = "120" if status == 429 else "1"
+            with self.subTest(method=method, status=status), \
+                    patch.object(review.requests, "request", return_value=response) as send:
+                with self.assertRaises(review.requests.HTTPError):
+                    review.GitLab(1, 2)("/draft_notes", method=method)
+                send.assert_called_once()
+
     def test_methods_and_empty_responses(self):
         reply = Mock(is_redirect=False, content=b"")
         with patch.object(review.requests, "request", return_value=reply) as request:

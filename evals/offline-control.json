@@ -1,0 +1,57 @@
+{
+  "cases": {
+    "catalog_clean": {
+      "clean": 1,
+      "fp": 0,
+      "noisy": 0
+    },
+    "catalog_defect": {
+      "fn": 1,
+      "fp": 0
+    },
+    "login_clean": {
+      "clean": 1,
+      "fp": 0,
+      "noisy": 0
+    },
+    "login_defect": {
+      "fn": 1,
+      "fp": 0
+    },
+    "metrics_clean": {
+      "clean": 1,
+      "fp": 0,
+      "noisy": 0
+    },
+    "metrics_defect": {
+      "fn": 1,
+      "fp": 0
+    },
+    "shipping_clean": {
+      "clean": 1,
+      "fp": 0,
+      "noisy": 0
+    },
+    "shipping_defect": {
+      "fn": 1,
+      "fp": 0
+    }
+  },
+  "complete": true,
+  "counts": {
+    "clean": 4,
+    "fn": 4,
+    "fp": 0,
+    "noisy": 0
+  },
+  "metrics": {
+    "clean_false_positive_rate": 0.0,
+    "exact_suggestion_rate": null,
+    "line_accuracy": null,
+    "precision": null,
+    "recall": 0.0,
+    "severity_agreement": null
+  },
+  "model": "offline-always-clean",
+  "suite": "63e87d1aa2dbb7437fc8e16e7d72c3cd24e07bce0a1b1278bc4fd16e72e1584c"
+}
