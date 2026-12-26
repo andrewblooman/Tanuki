@@ -22,14 +22,16 @@ class ReviewTests(unittest.TestCase):
                          renamed_file=False, deleted_file=False,
                          diff="@@ -1 +1 @@\n-old\n+new")
         self.mr = dict(sha=SHA, state="opened", source_project_id=1,
-                       draft=False, target_branch="main")
-        self.version = dict(head_commit_sha=SHA, base_commit_sha="b" * 40,
+                       draft=False, target_branch="main",
+                       diff_refs=dict(base_sha="b" * 40, start_sha="c" * 40, head_sha=SHA))
+        self.version = dict(id=3, head_commit_sha=SHA, base_commit_sha="b" * 40,
                             start_commit_sha="c" * 40, state="collected", real_size="1",
                             diffs=[self.file], patch_id_sha="patch")
         self.notes = []
         self.posts = []
         self.reject_inline = False
         self.drafts = []
+        self.versions = [dict(id=3, head_commit_sha=SHA)]
         self.model = Mock(return_value={"findings": []})
 
     def api(self, path="", method=None, **data):
@@ -45,8 +47,8 @@ class ReviewTests(unittest.TestCase):
             return self.notes
         if path.startswith("/draft_notes?"):
             return self.drafts
-        return {"": self.mr, "/versions": [dict(id=3, head_commit_sha=SHA)],
-                "/versions/3": self.version, "/approvals": {"approved_by": []}}[path]
+        return {"": self.mr, "/versions": self.versions,
+                f"/versions/{self.version['id']}": self.version, "/approvals": {"approved_by": []}}[path]
 
     def run_review(self, enabled=True):
         with patch.object(review, "infer", self.model):
@@ -136,13 +138,103 @@ class ReviewTests(unittest.TestCase):
     def test_already_reviewed_sha(self):
         self.notes = [dict(body=f"<!-- tanuki:{SHA} -->", author=dict(id=7))]
         self.model.return_value = {"findings": [finding()]}
-        self.run_review(False)
+        self.run_review()
+        self.model.assert_not_called()
         self.assertFalse(self.posts)
+
+    def remember_review(self):
+        self.notes = [dict(body=body, author=dict(id=7)) for body in self.published()]
+        self.posts.clear()
+        self.model.reset_mock()
+
+    def test_repeat_cannot_override_findings(self):
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review()
+        self.remember_review()
+        self.model.return_value = {"findings": []}
+        self.run_review()
+        self.model.assert_not_called()
+        self.assertFalse(self.posts)
+
+    def test_retry_after_approval_failure(self):
+        api = self.api
+
+        def fail_approval(path="", **data):
+            if path == "/approve":
+                raise review.requests.Timeout()
+            return api(path, **data)
+
+        with patch.object(self, "api", fail_approval), self.assertRaises(review.requests.Timeout):
+            self.run_review()
+        self.remember_review()
+        self.run_review()
+        self.model.assert_not_called()
+        self.assertEqual(self.paths(), ["/approve"])
+
+    def test_new_version_same_head_gets_fresh_review(self):
+        self.run_review(False)
+        self.remember_review()
+        self.version["id"] = self.versions[0]["id"] = 4
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review()
+        self.model.assert_called_once()
+        self.assertEqual(len(self.published()), 2)
+
+    def change_target_on_request(self, trigger):
+        api = self.api
+
+        def retarget(path="", **data):
+            if path == trigger:
+                self.mr["target_branch"] = "release"
+            return api(path, **data)
+
+        self.api = retarget
+
+    def test_retarget_while_drafting_blocks_publication(self):
+        self.change_target_on_request("/draft_notes")
+        self.run_review()
+        self.assertEqual(self.paths(), ["/draft_notes"])
+
+    def test_retarget_during_approval_lookup(self):
+        self.change_target_on_request("/approvals")
+        self.run_review()
+        self.assertEqual(self.paths(), ["/draft_notes", "/draft_notes/bulk_publish"])
 
     def test_other_authors_markers_ignored(self):
         self.notes = [dict(body=f"<!-- tanuki:{SHA} -->", author=dict(id=8))]
         self.run_review(False)
         self.assertEqual(len(self.published()), 1)
+
+    def change_during_review(self, **changes):
+        """Simulate the MR changing while the model runs; the API returns fresh objects."""
+        def infer(*args):
+            self.mr = dict(self.mr, **changes)
+            return {"findings": []}
+        self.model.side_effect = infer
+
+    def test_retarget_during_review_blocks_approval(self):
+        # Reviewed against "feature", retargeted to the default branch mid-review.
+        self.mr["target_branch"] = "feature"
+        self.change_during_review(target_branch="main")
+        self.run_review()
+        self.assertFalse(self.posts)
+
+    def test_diff_change_before_approval_blocks_it(self):
+        refs = self.mr["diff_refs"]
+        for changes in (dict(diff_refs=dict(refs, base_sha="x" * 40)),
+                        dict(diff_refs=dict(refs, start_sha="x" * 40)),
+                        dict(diff_refs={}), dict(draft=True), dict(target_branch="other")):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.change_during_review(**changes)
+                self.run_review()
+                self.assertNotIn("/approve", self.paths())
+
+    def test_new_version_before_approval_blocks_it(self):
+        self.model.side_effect = lambda *a: (self.versions.insert(0, dict(id=4, head_commit_sha=SHA)),
+                                             {"findings": []})[1]
+        self.run_review()
+        self.assertFalse(self.posts)
 
     def test_finding_blocks_approval(self):
         self.model.return_value = {"findings": [finding()]}
@@ -302,6 +394,14 @@ class MainTests(unittest.TestCase):
                             REVIEW_TOKEN="t"), \
                     patch.object(review, "review") as run:
                 review.main()
+                event["object_attributes"]["action"] = "update"
+                for changes, calls in (({}, 1), ({"target_branch": {"current": "main"}}, 2)):
+                    payload.seek(0)
+                    payload.truncate()
+                    json.dump(dict(event, changes=changes), payload)
+                    payload.flush()
+                    review.main()
+                    self.assertEqual(run.call_count, calls)
         api, sha, project, branch = run.call_args[0]
         self.assertEqual((sha, project, branch), (SHA, 42, None))
         self.assertTrue(api.url.endswith("/projects/42/merge_requests/5"))

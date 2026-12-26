@@ -294,23 +294,27 @@ def summary(sha, rows, posted, repeated, unplaced):
     return head + "\n".join(parts)
 
 
-def bot_notes(api):
-    """All note bodies (general and inline) written by the bot on this MR."""
-    bot, bodies = int(os.environ["BOT_USER_ID"]), []
+def bot_markers(api):
+    """Only trust markers on the first line of bot-authored notes."""
+    bot, markers = int(os.environ["BOT_USER_ID"]), set()
     for page in range(1, 51):
         batch = api(f"/notes?per_page=100&page={page}&sort=asc&order_by=created_at")
-        bodies += [n["body"] for n in batch if n["author"]["id"] == bot]
+        markers.update(n["body"].partition("\n")[0] for n in batch if n["author"]["id"] == bot)
         if len(batch) < 100:
-            break
-    return "\n".join(bodies)
+            return markers
+    raise RuntimeError("Incomplete MR note history")
 
 
-def publish(api, sha, version, rows):
-    """Post the review as draft notes, then publish them together: one notification."""
-    existing = bot_notes(api)
-    marker = f"<!-- tanuki:{sha} -->"
-    if marker in existing:
-        return
+def review_key(version, target):
+    # Include the target even when two branches currently point to the same commit.
+    identity = [version["id"], version["head_commit_sha"], version["base_commit_sha"],
+                version["start_commit_sha"], target]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def publish(api, version, target, rows, existing, marker):
+    """Return True only if this snapshot was published."""
+    sha = version["head_commit_sha"]
     # Drafts stay private to the bot until published; clear any a failed run left.
     for draft in api("/draft_notes?per_page=100"):
         api(f"/draft_notes/{int(draft['id'])}", method="DELETE")
@@ -320,7 +324,7 @@ def publish(api, sha, version, rows):
             unplaced.append(row)
             continue
         fp = fingerprint(row)
-        if f"tanuki:finding:{fp}" in existing:
+        if f"<!-- tanuki:finding:{fp} -->" in existing:
             repeated += 1
             continue
         try:
@@ -331,7 +335,25 @@ def publish(api, sha, version, rows):
                 raise
             unplaced.append(row)  # GitLab rejected the position; report it in the summary.
     api("/draft_notes", note=f"{marker}\n" + summary(sha, rows, posted, repeated, unplaced))
+    if not snapshot_is_current(api, version, target):
+        return False
     api("/draft_notes/bulk_publish", method="POST")
+    return True
+
+
+def snapshot_is_current(api, version, target, *, approval_project=None):
+    sha = version["head_commit_sha"]
+    latest, current = api("/versions"), api()
+    refs = current.get("diff_refs") or {}
+    return bool(
+        latest and latest[0]["id"] == version["id"]
+        and refs.get("head_sha") == sha == version["head_commit_sha"]
+        and refs.get("base_sha") == version["base_commit_sha"]
+        and refs.get("start_sha") == version["start_commit_sha"]
+        and current["state"] == "opened" and current["sha"] == sha
+        and current["target_branch"] == target
+        and (approval_project is None or
+             (current["source_project_id"] == approval_project and not current["draft"])))
 
 
 def review(api, sha, project, approval_branch):
@@ -341,22 +363,35 @@ def review(api, sha, project, approval_branch):
     try:
         version = snapshot(api, sha)
         files = version["diffs"]
-        skills = load_skills()
-        rows = validate(infer(prepare(files), skills), files, skills)
+        target = mr["target_branch"]
+        existing = bot_markers(api)
+        key = review_key(version, target)
+        flagged = f"<!-- tanuki:review:{key}:findings -->"
+        clean = f"<!-- tanuki:review:{key}:clean -->"
+        # Legacy summaries lack both a diff identity and a trustworthy outcome.
+        if flagged in existing or f"<!-- tanuki:{sha} -->" in existing:
+            return
+        rows = None
+        if clean not in existing:
+            skills = load_skills()
+            rows = validate(infer(prepare(files), skills), files, skills)
     except Exception:
         if api()["sha"] == sha:
             api("/notes", body=f"Tanuki review incomplete for {sha}. Manual review required.")
-        raise RuntimeError("Review failed during diff or model processing") from None
+        raise RuntimeError("Review failed during diff, note history or model processing") from None
 
-    current = api()
-    if current["state"] != "opened" or current["sha"] != sha:
-        return
-    publish(api, sha, version, rows)
-    if (approval_branch and not rows and current["source_project_id"] == project
-            and not current["draft"] and current["target_branch"] == approval_branch
-            and low_impact(files)):
+    if rows is not None:
+        if not snapshot_is_current(api, version, target):
+            return
+        marker = flagged if rows else clean
+        if not publish(api, version, target, rows, existing, marker) or rows:
+            return
+
+    if approval_branch and target == approval_branch and low_impact(files):
         approved = api("/approvals")["approved_by"]
-        if not any(a["user"]["id"] == int(os.environ["BOT_USER_ID"]) for a in approved):
+        if any(a["user"]["id"] == int(os.environ["BOT_USER_ID"]) for a in approved):
+            return
+        if snapshot_is_current(api, version, target, approval_project=project):
             api("/approve", sha=sha)
 
 
@@ -370,7 +405,8 @@ def main():
     project = int(attrs["target_project_id"])
     if attrs["action"] not in {"open", "reopen", "update"}:
         return
-    if attrs["action"] == "update" and not attrs.get("oldrev"):
+    if (attrs["action"] == "update" and not attrs.get("oldrev")
+            and "target_branch" not in event.get("changes", {})):
         return
     sha = attrs["last_commit"]["id"]
     if not re.fullmatch("[a-f0-9]{40,64}", sha):
