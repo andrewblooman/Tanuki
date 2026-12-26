@@ -61,4 +61,12 @@ Only same-project, non-draft MRs to the project's default branch with zero findi
 
 The reviewer needs GitLab diff versions with patch_id_sha and complete unified diffs. Binary, unavailable, oversized (over 60,000 serialized characters) or incomplete changes and invalid model output require manual review. Check failed jobs and retry after resolving the cause. The model sees only the patch. It can miss issues or follow malicious text. Use separate dependency scanning for verified CVEs and CI for test execution.
 
+## Operations
+
+GitLab CI runs offline tests on pushes, merge requests and eligible triggers. Only a trigger on the protected default branch can run the review job, after tests pass. Reviews remain serialised across projects to prevent concurrent draft cleanup and publication.
+
+The reviewer emits JSON lines to the job log. Use `review_started` for the project and MR IDs, `inference_usage` for token counts when supplied, `published` for severity and comment counts, and `review_finished` or `review_failed` for elapsed time. Processing failures include the stage and exception class. Logs omit payloads, source text, URLs and raw exception messages.
+
+GitLab reads and LiteLLM calls get up to three attempts for timeouts, connection failures other than TLS errors, and HTTP 429, 500, 502, 503 or 504. Backoff includes jitter. Numeric Retry-After values up to 30 seconds are honoured. Longer or unsupported values stop retries. Retrying inference may incur additional charges. GitLab writes are attempted once. After a write failure, check the MR and retry the job so Tanuki rechecks published markers and approval state.
+
 Run offline tests with Python 3.10+ and requirements.txt installed using `python -m unittest -v`.

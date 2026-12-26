@@ -416,6 +416,17 @@ class InferTests(unittest.TestCase):
         self.assertEqual(kwargs["json"]["model"], "gpt-oss-120b")
         self.assertFalse(kwargs["allow_redirects"])
 
+    @patch("review.time.sleep")
+    def test_inference_timeout_then_success(self, sleep):
+        reply = self.reply()
+        reply.json.return_value["usage"] = {"prompt_tokens": 12, "completion_tokens": "private"}
+        with patch.object(review.requests, "post", side_effect=[review.requests.Timeout(), reply]), \
+                self.assertLogs(level="INFO") as logs:
+            self.assertEqual(review.infer([], {}), {"findings": []})
+        sleep.assert_called_once()
+        self.assertEqual(json.loads(logs.records[-1].message),
+                         {"event": "inference_usage", "prompt_tokens": 12})
+
     def test_rejects_plain_http(self):
         with patch.dict("os.environ", LLM_BASE_URL="http://litellm.example.com"), \
                 patch.object(review.requests, "post") as post:
@@ -430,6 +441,19 @@ class InferTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    def test_failure_logs_no_exception_text(self):
+        with patch.object(review, "main", side_effect=ValueError("secret")), \
+                self.assertLogs(level="INFO") as logs, self.assertRaises(SystemExit) as exit:
+            review.run()
+        self.assertEqual(exit.exception.code, 1)
+        self.assertNotIn("secret", str(logs.output))
+        self.assertEqual(json.loads(logs.records[0].message)["event"], "review_failed")
+
+    def test_finished_log(self):
+        with patch.object(review, "main", return_value="stale"), self.assertLogs(level="INFO") as logs:
+            review.run()
+        self.assertEqual(json.loads(logs.records[0].message)["outcome"], "stale")
+
     def test_any_project_is_reviewed(self):
         event = {"object_kind": "merge_request", "object_attributes": {
             "target_project_id": 42, "iid": 5, "action": "open",
@@ -457,6 +481,36 @@ class MainTests(unittest.TestCase):
 
 @patch.dict("os.environ", CI_API_V4_URL="https://gitlab.example.com/api/v4", REVIEW_TOKEN="t")
 class GitLabClientTests(unittest.TestCase):
+    @patch("review.time.sleep")
+    def test_rate_limit_waits_then_recovers(self, sleep):
+        limited = review.requests.Response()
+        limited.status_code = 429
+        limited.headers["Retry-After"] = "5"
+        ok = Mock(is_redirect=False, content=b"[]")
+        ok.json.return_value = []
+        with patch.object(review.requests, "request", side_effect=[limited, ok]):
+            self.assertEqual(review.GitLab(1, 2)("/versions"), [])
+        sleep.assert_called_once_with(5)
+
+    @patch("review.time.sleep")
+    def test_read_retry_limit(self, sleep):
+        with patch.object(review.requests, "request", side_effect=review.requests.Timeout()) as send:
+            with self.assertRaises(review.requests.Timeout):
+                review.GitLab(1, 2)()
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_no_retry_for_writes_or_permanent_errors(self):
+        for method, status in (("POST", 503), ("DELETE", 502), ("GET", 403), ("GET", 429)):
+            response = review.requests.Response()
+            response.status_code = status
+            response.headers["Retry-After"] = "120" if status == 429 else "1"
+            with self.subTest(method=method, status=status), \
+                    patch.object(review.requests, "request", return_value=response) as send:
+                with self.assertRaises(review.requests.HTTPError):
+                    review.GitLab(1, 2)("/draft_notes", method=method)
+                send.assert_called_once()
+
     def test_methods_and_empty_responses(self):
         reply = Mock(is_redirect=False, content=b"")
         with patch.object(review.requests, "request", return_value=reply) as request:

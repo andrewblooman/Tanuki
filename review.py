@@ -1,6 +1,8 @@
 import hashlib
 import json
+import logging
 import os
+import random
 import re
 import time
 from pathlib import Path
@@ -120,12 +122,49 @@ def prepare(files):
             for f in files]
 
 
+def log_event(event, **fields):
+    """Only pass controlled labels and counters, never payloads or exception messages."""
+    logging.info(json.dumps({"event": event, **fields}))
+
+
+def failure_fields(error):
+    fields = {"error": type(error).__name__}
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        fields["status"] = error.response.status_code
+    return fields
+
+
+def request_with_retry(service, send, *args, **kwargs):
+    """For GitLab reads and inference only. Never replay a GitLab mutation."""
+    for attempt in range(1, 4):
+        try:
+            response = send(*args, **kwargs)
+            response.raise_for_status()
+            return response
+        except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as error:
+            response = error.response
+            status = response.status_code if response is not None else None
+            if (attempt == 3 or isinstance(error, requests.exceptions.SSLError)
+                    or (status is not None and status not in (429, 500, 502, 503, 504))):
+                raise
+            delay = 2 ** (attempt - 1) + random.random()
+            if response is not None and "Retry-After" in response.headers:
+                value = response.headers["Retry-After"].strip()
+                if not value.isdecimal() or len(value) > 2 or int(value) > 30:
+                    raise
+                delay = max(delay, int(value))
+            log_event("retry", service=service, attempt=attempt, status=status,
+                      error=type(error).__name__, delay_seconds=round(delay, 2))
+            time.sleep(delay)
+
+
 def infer(files, skills):
     """Call the LiteLLM proxy's OpenAI-compatible endpoint (backed by Bedrock)."""
     base = os.environ["LLM_BASE_URL"].rstrip("/")
     if not base.startswith("https://"):
         raise ValueError("LLM_BASE_URL must use https")
-    response = requests.post(
+    response = request_with_retry(
+        "litellm", requests.post,
         base + "/v1/chat/completions",
         headers={"Authorization": f"Bearer {os.environ['LLM_API_KEY']}"},
         json={
@@ -140,8 +179,12 @@ def infer(files, skills):
     )
     if response.is_redirect:
         raise RuntimeError("Unexpected redirect")
-    response.raise_for_status()
-    choice = response.json()["choices"][0]
+    result = response.json()
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        log_event("inference_usage", **{k: usage[k] for k in ("prompt_tokens", "completion_tokens")
+                                        if type(usage.get(k)) is int})
+    choice = result["choices"][0]
     if choice["finish_reason"] != "stop":
         raise ValueError("Incomplete model response")
     return json.loads(choice["message"]["content"])
@@ -222,11 +265,13 @@ class GitLab:
         return self.request(self.url + path, method, **data)
 
     def request(self, url, method=None, **data):
-        response = requests.request(
-            method or ("POST" if data else "GET"), url, headers=self.headers,
-            json=data or None, timeout=30, allow_redirects=False,
-        )
-        response.raise_for_status()
+        method = method or ("POST" if data else "GET")
+        options = dict(headers=self.headers, json=data or None, timeout=30, allow_redirects=False)
+        if method == "GET":
+            response = request_with_retry("gitlab", requests.request, method, url, **options)
+        else:
+            response = requests.request(method, url, **options)
+            response.raise_for_status()
         if response.is_redirect:
             raise RuntimeError("Unexpected redirect")
         return response.json() if response.content else None
@@ -394,6 +439,9 @@ def publish(api, version, target, rows, existing, marker):
     if not snapshot_is_current(api, version, target):
         return False
     api("/draft_notes/bulk_publish", method="POST", ids=[*draft_ids, draft["id"]])
+    log_event("published", findings=len(rows), inline=len(draft_ids), repeated=repeated,
+              unplaced=len(unplaced), severity={level: sum(r["rank"] == i for r in rows)
+                                               for i, level in enumerate(LEVELS)})
     return True
 
 
@@ -415,40 +463,53 @@ def snapshot_is_current(api, version, target, *, approval_project=None):
 def review(api, sha, project, approval_branch):
     mr = api()
     if mr["state"] != "opened" or mr["sha"] != sha:
-        return
+        return "stale"
+    stage = "snapshot"
     try:
         version = snapshot(api, sha)
         files = version["diffs"]
         target = mr["target_branch"]
+        log_event("snapshot", files=len(files))
+        stage = "history"
         existing = bot_markers(api)
         key = review_key(version, target)
         flagged = f"<!-- tanuki:review:{key}:findings -->"
         clean = f"<!-- tanuki:review:{key}:clean -->"
         # Legacy summaries lack both a diff identity and a trustworthy outcome.
         if flagged in existing or f"<!-- tanuki:{sha} -->" in existing:
-            return
+            return "already_reviewed"
         rows = None
         if clean not in existing:
+            stage = "skills"
             skills = load_skills()
-            rows = validate(infer(prepare(files), skills), files, skills)
-    except Exception:
+            stage = "inference"
+            result = infer(prepare(files), skills)
+            stage = "validation"
+            rows = validate(result, files, skills)
+    except Exception as error:
+        log_event("processing_failed", stage=stage, **failure_fields(error))
         if api()["sha"] == sha:
             api("/notes", body=f"Tanuki review incomplete for {sha}. Manual review required.")
         raise RuntimeError("Review failed during diff, note history or model processing") from None
 
     if rows is not None:
         if not snapshot_is_current(api, version, target):
-            return
+            return "stale"
         marker = flagged if rows else clean
-        if not publish(api, version, target, rows, existing, marker) or rows:
-            return
+        if not publish(api, version, target, rows, existing, marker):
+            return "stale"
+        if rows:
+            return "published"
 
     if approval_branch and target == approval_branch and low_impact(files):
         approved = api("/approvals")["approved_by"]
         if any(a["user"]["id"] == int(os.environ["BOT_USER_ID"]) for a in approved):
-            return
+            return "already_approved"
         if snapshot_is_current(api, version, target, approval_project=project):
             api("/approve", sha=sha)
+            return "approved"
+        return "approval_skipped"
+    return "already_reviewed" if rows is None else "published"
 
 
 def main():
@@ -467,10 +528,25 @@ def main():
     sha = attrs["last_commit"]["id"]
     if not re.fullmatch("[a-f0-9]{40,64}", sha):
         raise ValueError("Invalid SHA")
-    api = GitLab(project, int(attrs["iid"]))
+    iid = int(attrs["iid"])
+    log_event("review_started", project_id=project, mr_iid=iid)
+    api = GitLab(project, iid)
     approval_branch = api.default_branch() if os.getenv("AUTO_APPROVE") == "true" else None
-    review(api, sha, project, approval_branch)
+    return review(api, sha, project, approval_branch)
+
+
+def run():
+    started = time.monotonic()
+    try:
+        outcome = main()
+    except Exception as error:
+        log_event("review_failed", **failure_fields(error),
+                  duration_seconds=round(time.monotonic() - started, 3))
+        raise SystemExit(1) from None
+    log_event("review_finished", outcome=outcome or "ignored",
+              duration_seconds=round(time.monotonic() - started, 3))
 
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    run()

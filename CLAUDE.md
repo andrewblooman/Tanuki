@@ -14,13 +14,13 @@ python3.14 -m unittest -v                                   # all tests (offline
 python3.14 -m unittest test_review.ReviewTests.test_suggestion   # single test
 ```
 
-CI (`.gitlab-ci.yml`) runs `python -m unittest` and then `python review.py` on `python:3.12-slim`, only for trigger pipelines on the protected default branch. There is no linter or build step.
+CI (`.gitlab-ci.yml`) runs `python -m unittest` and then `python review.py` on `python:3.12-slim`, for pushes, merge requests and eligible triggers. Only triggers on the protected default branch can run the serialised review job after tests pass. There is no linter or build step.
 
 Runtime env vars: `TRIGGER_PAYLOAD` (set by GitLab), `CI_API_V4_URL`, `REVIEW_TOKEN`, `BOT_USER_ID`, `LLM_BASE_URL` (must be https), `LLM_API_KEY`, `LLM_MODEL`, optional `AUTO_APPROVE=true`.
 
 ## Architecture (all in `review.py`)
 
-Flow: `main()` → `review()` → `snapshot()` → `load_skills()` → `prepare()` + `infer()` → `validate()` → `publish()` → optional approval.
+Flow: `run()` → `main()` → `review()` → `snapshot()` → `load_skills()` → `prepare()` + `infer()` → `validate()` → `publish()` → optional approval.
 
 - **Event filtering (`main`)**: only `merge_request` events with action open/reopen/update, and update with `oldrev` (a new commit) or a target branch change. The payload only selects which MR to review; MR state and SHA are always re-read from the API, and the review stops if the head SHA changes while it runs.
 - **Diff snapshot (`snapshot`)**: polls MR `versions` until the version for the SHA is `collected` with `patch_id_sha`, then returns the whole version. `base/start/head_commit_sha` from it are needed for inline positions. Collapsed, too-large, incomplete or over-60,000-character diffs raise an error and lead to a "review incomplete" note.
