@@ -70,3 +70,7 @@ The reviewer emits JSON lines to the job log. Use `review_started` for the proje
 GitLab reads and LiteLLM calls get up to three attempts for timeouts, connection failures other than TLS errors, and HTTP 429, 500, 502, 503 or 504. Backoff includes jitter. Numeric Retry-After values up to 30 seconds are honoured. Longer or unsupported values stop retries. Retrying inference may incur additional charges. GitLab writes are attempted once. After a write failure, check the MR and retry the job so Tanuki rechecks published markers and approval state.
 
 Run offline tests with Python 3.10+ and requirements.txt installed using `python -m unittest -v`.
+
+## Model evaluation
+
+Run `python -m evals.runner` for the offline control or `python -m evals.runner --live` to evaluate the configured LiteLLM model on eight synthetic patches. The [evaluation guide](evals/README.md) explains the metrics, cost estimate and limitations. These commands never post to GitLab.

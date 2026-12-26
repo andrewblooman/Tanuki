@@ -158,7 +158,7 @@ def request_with_retry(service, send, *args, **kwargs):
             time.sleep(delay)
 
 
-def infer(files, skills):
+def infer(files, skills, *, on_usage=None):
     """Call the LiteLLM proxy's OpenAI-compatible endpoint (backed by Bedrock)."""
     base = os.environ["LLM_BASE_URL"].rstrip("/")
     if not base.startswith("https://"):
@@ -182,6 +182,8 @@ def infer(files, skills):
     result = response.json()
     usage = result.get("usage")
     if isinstance(usage, dict):
+        if on_usage is not None:
+            on_usage(usage)
         log_event("inference_usage", **{k: usage[k] for k in ("prompt_tokens", "completion_tokens")
                                         if type(usage.get(k)) is int})
     choice = result["choices"][0]
