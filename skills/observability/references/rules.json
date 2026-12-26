@@ -1,0 +1,20 @@
+{
+  "silent_production_failure": {
+    "severity": "high",
+    "guideline": "An error is caught and discarded, a failure returns a default value with no signal, or a fallback activates with no log or metric.",
+    "target_state": "Every failure path either propagates the error or logs it with context and increments a metric, so that it is alertable.",
+    "evidence": "The error path and the production failure that would go unnoticed."
+  },
+  "unbounded_metric_cardinality": {
+    "severity": "medium",
+    "guideline": "A metric label or span attribute that is aggregated takes values from an unbounded set, such as user IDs, request IDs, raw URLs or error messages.",
+    "target_state": "Metric labels come from a small, fixed set of values, and high-cardinality identifiers go in logs or trace attributes.",
+    "evidence": "The metric, the label and the source of its unbounded values."
+  },
+  "lost_diagnostic_context": {
+    "severity": "low",
+    "guideline": "A log, exception or span loses the correlation ID, the original exception or the identifiers needed to debug it.",
+    "target_state": "Structured logs and wrapped exceptions keep the correlation ID, the cause and the key identifiers, without secrets.",
+    "evidence": "The context that was removed and the failure it would help diagnose."
+  }
+}

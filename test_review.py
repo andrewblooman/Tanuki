@@ -1,0 +1,321 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch, Mock
+
+import review
+
+SHA = "a" * 40
+
+
+def finding(**overrides):
+    return dict(dict(skill="tests", rule="missing_behavior_test", path="README.md",
+                     line=1, end_line=1, detail="example", suggestion=""), **overrides)
+
+
+@patch.dict("os.environ", BOT_USER_ID="7")
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.file = dict(old_path="README.md", new_path="README.md",
+                         a_mode="100644", b_mode="100644", new_file=False,
+                         renamed_file=False, deleted_file=False,
+                         diff="@@ -1 +1 @@\n-old\n+new")
+        self.mr = dict(sha=SHA, state="opened", source_project_id=1,
+                       draft=False, target_branch="main")
+        self.version = dict(head_commit_sha=SHA, base_commit_sha="b" * 40,
+                            start_commit_sha="c" * 40, state="collected", real_size="1",
+                            diffs=[self.file], patch_id_sha="patch")
+        self.notes = []
+        self.posts = []
+        self.reject_inline = False
+        self.drafts = []
+        self.model = Mock(return_value={"findings": []})
+
+    def api(self, path="", method=None, **data):
+        if method == "DELETE":
+            self.posts.append(("DELETE " + path, data))
+            return
+        if data or method == "POST":
+            if path == "/draft_notes" and "position" in data and self.reject_inline:
+                raise review.requests.HTTPError(response=Mock(status_code=400))
+            self.posts.append((path, data))
+            return
+        if path.startswith("/notes?"):
+            return self.notes
+        if path.startswith("/draft_notes?"):
+            return self.drafts
+        return {"": self.mr, "/versions": [dict(id=3, head_commit_sha=SHA)],
+                "/versions/3": self.version, "/approvals": {"approved_by": []}}[path]
+
+    def run_review(self, enabled=True):
+        with patch.object(review, "infer", self.model):
+            review.review(self.api, SHA, 1, "main" if enabled else None)
+
+    def paths(self):
+        return [p for p, _ in self.posts]
+
+    def published(self):
+        """Draft bodies in the order they were created, checking they were published."""
+        self.assertEqual(self.paths()[-1], "/draft_notes/bulk_publish")
+        return [d["note"] for p, d in self.posts if p == "/draft_notes"]
+
+    def test_approval_bound_to_sha(self):
+        self.run_review()
+        self.assertEqual(self.posts[-1], ("/approve", {"sha": SHA}))
+
+    def test_disabled(self):
+        self.run_review(False)
+        self.assertEqual(self.paths(), ["/draft_notes", "/draft_notes/bulk_publish"])
+        self.assertIn("No findings", self.published()[0])
+
+    def test_inline_comment(self):
+        self.model.return_value = {"findings": [finding(detail="example\n/close @all")]}
+        self.run_review()
+        self.assertEqual(self.paths(), ["/draft_notes", "/draft_notes", "/draft_notes/bulk_publish"])
+        inline = self.posts[0][1]
+        self.assertEqual(inline["position"], dict(
+            position_type="text", base_sha="b" * 40, start_sha="c" * 40, head_sha=SHA,
+            old_path="README.md", new_path="README.md", new_line=1))
+        self.assertIn("**MEDIUM** · tests / missing_behavior_test", inline["note"])
+        self.assertIn("` example /close @all `", inline["note"])
+        self.assertNotIn("\n/close", inline["note"])
+        self.assertNotIn("suggestion", inline["note"])
+        self.assertIn("1 posted as inline comments", self.published()[1])
+
+    def test_leftover_drafts_cleared_first(self):
+        self.drafts = [dict(id=11), dict(id=12)]
+        self.run_review(False)
+        self.assertEqual(self.paths()[:2], ["DELETE /draft_notes/11", "DELETE /draft_notes/12"])
+
+    def test_suggestion(self):
+        self.model.return_value = {"findings": [finding(suggestion="newer\n")]}
+        self.run_review()
+        self.assertTrue(self.published()[0].endswith("```suggestion:-0+0\nnewer\n```"))
+
+    def test_unsafe_or_noop_suggestions_dropped(self):
+        for text in ("/merge", "  /approve", "a\n```\n/close", "new"):
+            with self.subTest(text=text):
+                self.posts.clear()
+                self.model.return_value = {"findings": [finding(suggestion=text)]}
+                self.run_review()
+                self.assertNotIn("```suggestion", self.published()[0])
+
+    def test_multiline_context_anchor(self):
+        self.file["diff"] = "@@ -4,3 +4,4 @@\n a\n-b\n+B\n+C\n d"
+        self.model.return_value = {"findings": [finding(line=5, end_line=7, suggestion="X\nY\nZ")]}
+        self.run_review()
+        inline = self.posts[0][1]
+        self.assertEqual((inline["position"]["new_line"], inline["position"]["old_line"]), (7, 6))
+        self.assertIn("```suggestion:-2+0\nX\nY\nZ\n```", inline["note"])
+
+    def test_bad_anchor_goes_to_summary(self):
+        self.model.return_value = {"findings": [finding(line=99, end_line=99, detail="far away")]}
+        self.run_review()
+        [body] = self.published()
+        self.assertIn("1 not tied to a diff line", body)
+        self.assertIn("README.md — far away", body)
+
+    def test_rejected_position_goes_to_summary(self):
+        self.reject_inline = True
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review()
+        [body] = self.published()
+        self.assertIn("1 not tied to a diff line", body)
+
+    def test_repeated_finding_not_reposted(self):
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review(False)
+        inline = self.published()[0]
+        self.posts.clear()
+        self.notes = [dict(body=inline, author=dict(id=7))]
+        self.run_review(False)
+        [body] = self.published()
+        self.assertIn("1 already raised", body)
+
+    def test_already_reviewed_sha(self):
+        self.notes = [dict(body=f"<!-- tanuki:{SHA} -->", author=dict(id=7))]
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review(False)
+        self.assertFalse(self.posts)
+
+    def test_other_authors_markers_ignored(self):
+        self.notes = [dict(body=f"<!-- tanuki:{SHA} -->", author=dict(id=8))]
+        self.run_review(False)
+        self.assertEqual(len(self.published()), 1)
+
+    def test_finding_blocks_approval(self):
+        self.model.return_value = {"findings": [finding()]}
+        self.run_review()
+        self.assertNotIn("/approve", self.paths())
+
+    def test_invalid_model_response(self):
+        for result in ({"findings": None}, {"findings": [finding(line="1")]},
+                       {"findings": [finding(path="other.py")]}):
+            with self.subTest(result=result):
+                self.posts.clear()
+                self.model.return_value = result
+                with self.assertRaises(RuntimeError):
+                    self.run_review()
+                self.assertIn("incomplete", self.posts[0][1]["body"])
+
+    def test_truncated(self):
+        self.version["real_size"] = "2"
+        with self.assertRaises(RuntimeError):
+            self.run_review()
+        self.model.assert_not_called()
+
+    def test_stale(self):
+        def change_head(*args):
+            self.mr["sha"] = "b" * 40
+            return {"findings": []}
+        self.model.side_effect = change_head
+        self.run_review()
+        self.assertFalse(self.posts)
+
+    def test_exclusions(self):
+        for changes in (dict(new_path="app.py", old_path="app.py"), dict(new_file=True),
+                        dict(b_mode="120000"), dict(diff="@@ @@\n" + "+x\n" * 31)):
+            self.assertFalse(review.low_impact([self.file | changes]))
+
+    def test_fork(self):
+        self.mr["source_project_id"] = 2
+        self.run_review()
+        self.assertNotIn("/approve", self.paths())
+
+    def test_non_default_branch_not_approved(self):
+        self.mr["target_branch"] = "release"
+        self.run_review()
+        self.assertNotIn("/approve", self.paths())
+
+    def test_unknown_rule(self):
+        self.model.return_value = {"findings": [finding(rule="made_up")]}
+        with self.assertRaises(RuntimeError):
+            self.run_review()
+        self.assertIn("incomplete", self.posts[0][1]["body"])
+
+
+class DiffTests(unittest.TestCase):
+    def test_numbering(self):
+        lines, numbered = review.parse_diff("@@ -4,3 +4,4 @@\n a\n-b\n+B\n+C\n d\n\\ No newline")
+        self.assertEqual(lines, {4: (4, "a", 0), 5: (None, "B", 0), 6: (None, "C", 0),
+                                 7: (6, "d", 0)})
+        self.assertEqual(numbered.splitlines()[1:5],
+                         ["     4  a", "       -b", "     5 +B", "     6 +C"])
+
+    def test_span_across_hunks_not_anchored(self):
+        file = dict(new_path="a.py", old_path="a.py",
+                    diff="@@ -1 +1 @@\n+x\n@@ -2 +2 @@\n+y")
+        result = {"findings": [finding(path="a.py", line=1, end_line=2)]}
+        rows = review.validate(result, [file], review.load_skills())
+        self.assertFalse(rows[0]["anchored"])
+
+
+class SkillLoaderTests(unittest.TestCase):
+    RULE = dict(severity="high", guideline="g", target_state="t", evidence="e")
+
+    def make(self, root, name="demo", frontmatter=None, body="Do things.", rules=None):
+        folder = Path(root) / name
+        (folder / "references").mkdir(parents=True)
+        frontmatter = frontmatter if frontmatter is not None else (
+            f"name: {name}\ndescription: Demo skill. Use for tests.")
+        (folder / "SKILL.md").write_text(f"---\n{frontmatter}\n---\n{body}\n")
+        (folder / "references" / "rules.json").write_text(
+            json.dumps(rules if rules is not None else {"r": self.RULE}))
+        return folder
+
+    def test_repository_skills_valid(self):
+        skills = review.load_skills()
+        self.assertEqual(set(skills), {"quality", "security", "tests", "observability"})
+        for skill in skills.values():
+            self.assertTrue(skill["description"] and skill["instructions"])
+
+    def test_valid_skill(self):
+        with tempfile.TemporaryDirectory() as root:
+            skill = review.load_skill(self.make(root))
+        self.assertEqual(skill["rules"]["r"]["severity"], "high")
+        self.assertEqual(skill["instructions"], "Do things.")
+
+    def test_invalid_skills(self):
+        cases = [
+            dict(frontmatter="name: other\ndescription: d"),
+            dict(frontmatter="name: Demo\ndescription: d", name="Demo"),
+            dict(frontmatter="name: demo"),
+            dict(frontmatter="name: demo\ndescription: " + "x" * 1025),
+            dict(body=""),
+            dict(rules={}),
+            dict(rules={"r": dict(self.RULE, severity="urgent")}),
+            dict(rules={"r": dict(self.RULE, target_state="")}),
+            dict(rules={"r": {"severity": "high"}}),
+        ]
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                with self.assertRaises(ValueError):
+                    review.load_skill(self.make(root, **case))
+
+    def test_missing_required(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.make(root, "quality")
+            with self.assertRaises(ValueError):
+                review.load_skills(Path(root))
+
+
+@patch.dict("os.environ", LLM_BASE_URL="https://litellm.example.com/",
+            LLM_API_KEY="sk-test", LLM_MODEL="gpt-oss-120b")
+class InferTests(unittest.TestCase):
+    def reply(self, finish="stop", content='{"findings": []}'):
+        return Mock(is_redirect=False, status_code=200, json=Mock(return_value={
+            "choices": [{"finish_reason": finish, "message": {"content": content}}]}))
+
+    def test_calls_litellm_proxy(self):
+        with patch.object(review.requests, "post", return_value=self.reply()) as post:
+            self.assertEqual(review.infer([], {}), {"findings": []})
+        url, kwargs = post.call_args[0][0], post.call_args[1]
+        self.assertEqual(url, "https://litellm.example.com/v1/chat/completions")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer sk-test")
+        self.assertEqual(kwargs["json"]["model"], "gpt-oss-120b")
+        self.assertFalse(kwargs["allow_redirects"])
+
+    def test_rejects_plain_http(self):
+        with patch.dict("os.environ", LLM_BASE_URL="http://litellm.example.com"), \
+                patch.object(review.requests, "post") as post:
+            with self.assertRaises(ValueError):
+                review.infer([], {})
+        post.assert_not_called()
+
+    def test_truncated_response(self):
+        with patch.object(review.requests, "post", return_value=self.reply("length")):
+            with self.assertRaises(ValueError):
+                review.infer([], {})
+
+
+class MainTests(unittest.TestCase):
+    def test_any_project_is_reviewed(self):
+        event = {"object_kind": "merge_request", "object_attributes": {
+            "target_project_id": 42, "iid": 5, "action": "open",
+            "last_commit": {"id": SHA}}}
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as payload:
+            json.dump(event, payload)
+            payload.flush()
+            with patch.dict("os.environ", TRIGGER_PAYLOAD=payload.name,
+                            CI_API_V4_URL="https://gitlab.example.com/api/v4",
+                            REVIEW_TOKEN="t"), \
+                    patch.object(review, "review") as run:
+                review.main()
+        api, sha, project, branch = run.call_args[0]
+        self.assertEqual((sha, project, branch), (SHA, 42, None))
+        self.assertTrue(api.url.endswith("/projects/42/merge_requests/5"))
+
+
+@patch.dict("os.environ", CI_API_V4_URL="https://gitlab.example.com/api/v4", REVIEW_TOKEN="t")
+class GitLabClientTests(unittest.TestCase):
+    def test_methods_and_empty_responses(self):
+        reply = Mock(is_redirect=False, content=b"")
+        with patch.object(review.requests, "request", return_value=reply) as request:
+            api = review.GitLab(1, 2)
+            self.assertIsNone(api("/draft_notes/bulk_publish", method="POST"))
+            self.assertIsNone(api("/draft_notes/5", method="DELETE"))
+        calls = [(c.args[0], c.args[1], c.kwargs["json"]) for c in request.call_args_list]
+        base = "https://gitlab.example.com/api/v4/projects/1/merge_requests/2"
+        self.assertEqual(calls, [("POST", base + "/draft_notes/bulk_publish", None),
+                                 ("DELETE", base + "/draft_notes/5", None)])

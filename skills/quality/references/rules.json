@@ -1,0 +1,26 @@
+{
+  "irreversible_data_loss": {
+    "severity": "critical",
+    "guideline": "The change can delete, overwrite or corrupt persisted data with no recovery path: unscoped deletes, destructive migrations, truncating writes or lost updates.",
+    "target_state": "Destructive operations are scoped by key, run in a transaction or behind a backup, and migrations are reversible or staged.",
+    "evidence": "The operation, the input or condition that triggers it, and the data that would be lost."
+  },
+  "functional_regression": {
+    "severity": "high",
+    "guideline": "Existing or intended behaviour breaks: wrong logic, unhandled error paths, race conditions, or a breaking change to an interface, schema or stored format.",
+    "target_state": "Behaviour is correct for normal, boundary and error inputs, and interface changes stay compatible with existing callers.",
+    "evidence": "The input or sequence that fails and the expected versus actual result."
+  },
+  "resource_leak": {
+    "severity": "medium",
+    "guideline": "A file, connection, lock, goroutine, thread or transaction is not released on some path, or an unbounded cache or queue grows without limit.",
+    "target_state": "Every resource has a scoped lifetime that releases it on success and error paths, and collections have bounds.",
+    "evidence": "Where the resource is acquired and the path on which it is not released."
+  },
+  "maintainability": {
+    "severity": "low",
+    "guideline": "The change duplicates an existing business rule, hides a side effect, or adds complexity that will plausibly cause a future defect.",
+    "target_state": "Each rule lives in one place, side effects are explicit, and new logic is no harder to change than the code around it.",
+    "evidence": "The duplicated or hidden behaviour and the change that would likely go wrong because of it."
+  }
+}

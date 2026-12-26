@@ -1,0 +1,26 @@
+{
+  "confirmed_critical_runtime_or_dependency": {
+    "severity": "critical",
+    "guideline": "The diff adds or keeps a runtime, base image or dependency version with a known critical vulnerability, and the advisory is cited in the diff.",
+    "target_state": "Runtimes and dependencies are pinned to a supported version outside every critical advisory's affected range.",
+    "evidence": "Advisory ID, affected version range and the exact version introduced by the diff."
+  },
+  "sensitive_data_exposure_or_auth_bypass": {
+    "severity": "critical",
+    "guideline": "A secret is committed, sensitive data reaches logs, responses or third parties, or an authentication or authorization check is removed, bypassable or missing on a new entry point.",
+    "target_state": "Secrets come from a secret store, sensitive fields are redacted at the boundary, and every entry point authenticates and authorizes before data access.",
+    "evidence": "The file, the data or check involved, and the request or code path that reaches it."
+  },
+  "unintended_public_access": {
+    "severity": "high",
+    "guideline": "Infrastructure or application config makes a private resource reachable by anonymous or all-authenticated principals.",
+    "target_state": "Resources are private by default, with access granted to named principals and Block Public Access enabled where supported.",
+    "evidence": "The policy or setting that grants access and why the effective permission is public."
+  },
+  "weakened_security_control": {
+    "severity": "medium",
+    "guideline": "The diff loosens an existing control: TLS verification, CSRF, input validation, rate limits, wildcard IAM actions or reduced audit logging.",
+    "target_state": "Existing controls stay at least as strict, and any exception is scoped narrowly and documented in code.",
+    "evidence": "The control before and after the change, and what it now permits."
+  }
+}

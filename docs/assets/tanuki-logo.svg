@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="t">
+  <title id="t">Tanuki</title>
+  <rect width="256" height="256" rx="56" fill="#1e2b38"/>
+  <path d="M64 100 Q56 56 92 60 Q108 64 114 86 Z" fill="#7a4e33"/>
+  <path d="M192 100 Q200 56 164 60 Q148 64 142 86 Z" fill="#7a4e33"/>
+  <path d="M75 92 Q72 70 92 71 Q102 75 106 86 Z" fill="#4a2f20"/>
+  <path d="M181 92 Q184 70 164 71 Q154 75 150 86 Z" fill="#4a2f20"/>
+  <path d="M52 146 L32 172 L56 168 L44 190 L76 178 Z" fill="#b98454" stroke="#b98454" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M204 146 L224 172 L200 168 L212 190 L180 178 Z" fill="#b98454" stroke="#b98454" stroke-width="4" stroke-linejoin="round"/>
+  <ellipse cx="128" cy="142" rx="82" ry="66" fill="#b98454"/>
+  <path d="M128 78 Q118 100 128 120 Q138 100 128 78 Z" fill="#7a4e33"/>
+  <ellipse cx="96" cy="108" rx="14" ry="6" fill="#f1dfc2"/>
+  <ellipse cx="160" cy="108" rx="14" ry="6" fill="#f1dfc2"/>
+  <ellipse cx="128" cy="172" rx="46" ry="32" fill="#f1dfc2"/>
+  <path d="M68 128 Q84 110 108 121 Q122 130 113 151 Q101 169 80 159 Q64 148 68 128 Z" fill="#2a1f1a"/>
+  <path d="M188 128 Q172 110 148 121 Q134 130 143 151 Q155 169 176 159 Q192 148 188 128 Z" fill="#2a1f1a"/>
+  <circle cx="94" cy="137" r="8" fill="#fbf6ee"/>
+  <circle cx="96" cy="138" r="4.5" fill="#120d0b"/>
+  <circle cx="97.6" cy="136.2" r="1.6" fill="#ffffff"/>
+  <circle cx="162" cy="137" r="8" fill="#fbf6ee"/>
+  <circle cx="160" cy="138" r="4.5" fill="#120d0b"/>
+  <circle cx="161.6" cy="136.2" r="1.6" fill="#ffffff"/>
+  <ellipse cx="128" cy="160" rx="10" ry="7" fill="#2a1f1a"/>
+  <path d="M128 166 Q128 175 119 177 M128 166 Q128 175 137 177" fill="none" stroke="#2a1f1a" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="162" cy="137" r="27" fill="#bfe3ff" fill-opacity="0.22" stroke="#e9f1f8" stroke-width="7"/>
+  <path d="M146 124 Q152 116 161 116" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-opacity="0.85"/>
+  <line x1="182" y1="157" x2="197" y2="172" stroke="#e9f1f8" stroke-width="10" stroke-linecap="round"/>
+  <line x1="197" y1="172" x2="216" y2="192" stroke="#4fb3a9" stroke-width="14" stroke-linecap="round"/>
+</svg>

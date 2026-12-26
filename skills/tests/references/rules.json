@@ -1,0 +1,20 @@
+{
+  "missing_security_or_data_integrity_test": {
+    "severity": "high",
+    "guideline": "Changed authentication, authorization, validation, migration or data-writing logic has no test in the diff for its denial or failure case.",
+    "target_state": "Security and data-integrity logic has tests for both the allowed and the denied or failed case.",
+    "evidence": "The changed logic, the missing scenario and the assertion the test should make."
+  },
+  "missing_behavior_test": {
+    "severity": "medium",
+    "guideline": "A new or changed behaviour (branch, return value, side effect) has no test in the diff that asserts its outcome.",
+    "target_state": "Every new or changed behaviour has at least one test with a specific assertion on its outcome.",
+    "evidence": "The behaviour, the missing scenario and the expected assertion."
+  },
+  "missing_edge_case": {
+    "severity": "low",
+    "guideline": "Tests exist for the change but skip a boundary that the code explicitly handles, such as a limit, an empty input or a null.",
+    "target_state": "Boundaries named in the code have a test at the boundary value.",
+    "evidence": "The boundary in the code and the test case that is missing."
+  }
+}

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="20" role="img" aria-label="inference: Amazon Bedrock">
+  <title>inference: Amazon Bedrock</title>
+  <linearGradient id="s-inference" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient>
+  <clipPath id="r-inference"><rect width="180" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r-inference)">
+    <rect width="73" height="20" fill="#555"/>
+    <rect x="73" width="107" height="20" fill="#c7511f"/>
+    <rect width="180" height="20" fill="url(#s-inference)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">
+    <text x="36.5" y="14">inference</text>
+    <text x="126.5" y="14">Amazon Bedrock</text>
+  </g>
+</svg>

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="118" height="20" role="img" aria-label="GitLab: Ultimate">
+  <title>GitLab: Ultimate</title>
+  <linearGradient id="s-gitlab" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient>
+  <clipPath id="r-gitlab"><rect width="118" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r-gitlab)">
+    <rect width="52" height="20" fill="#555"/>
+    <rect x="52" width="66" height="20" fill="#554488"/>
+    <rect width="118" height="20" fill="url(#s-gitlab)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">
+    <text x="26.0" y="14">GitLab</text>
+    <text x="85.0" y="14">Ultimate</text>
+  </g>
+</svg>

@@ -1,0 +1,10 @@
+review:
+  image: python:3.12-slim
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "trigger" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+  resource_group: tanuki
+  timeout: 15m
+  script:
+    - python -m pip install -r requirements.txt
+    - python -m unittest
+    - python review.py
